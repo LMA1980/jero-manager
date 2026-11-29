@@ -52,8 +52,12 @@ libc = "0.2"
 tokio = { version = "1.54.1", features = ["process", "rt", "net", "io-util", "sync", "macros", "signal", "time"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
+rustls-pemfile = "2.2"
+rustls-pki-types = "1"
 zerocopy = { version = "0.8.63", features = ["derive"] }
 duckdb = { version = "=1.2.2", default-features = false }
 
 [dev-dependencies]
 jero-kv-cache = { version = "0.1.0", git = "https://github.com/LMA1980/jero-kv-cache.git", branch = "main" }
+rcgen = "0.14"

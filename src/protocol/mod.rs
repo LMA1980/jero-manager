@@ -29,15 +29,21 @@ pub use embeddings::{
     validate_rerank_request,
 };
 pub use mr_endpoints::{
-    AuthClock, ENV_ALLOW_LOOPBACK_NO_SECRET, ENV_AUTH_HEADER_GUIDE, ENV_AUTH_POLICY_FILE,
-    ENV_MEMLOCK_CEILING_BYTES, ENV_OPENAI_BASE_URL, ENV_OPENAI_ROUTES, ENV_PROXY_SECRET,
+    AuthClock, CachedSession, DEFAULT_INTROSPECTION_TIMEOUT, DEFAULT_SESSION_CACHE_TTL_MS,
+    ENV_ALLOW_LOOPBACK_NO_SECRET, ENV_AUTH_HEADER_GUIDE, ENV_AUTH_INTROSPECTION_URL,
+    ENV_AUTH_POLICY_FILE, ENV_MEMLOCK_CEILING_BYTES, ENV_MTLS_CA, ENV_MTLS_CERT, ENV_MTLS_KEY,
+    ENV_MU_AUTH_INTROSPECTION_URL, ENV_MU_AUTH_MTLS_CA, ENV_MU_AUTH_MTLS_CERT,
+    ENV_MU_AUTH_MTLS_KEY, ENV_OPENAI_BASE_URL, ENV_OPENAI_ROUTES, ENV_PROXY_SECRET,
     ENV_PROXY_SECRET_FILE, ENV_WIREGUARD_ENDPOINT, ENV_WIREGUARD_INTERFACE_STATE,
     ENV_WIREGUARD_STATUS_FILE, ENV_WIREGUARD_TUNNEL_CIDR, ModelRunnerAuthBundle,
     ModelRunnerAuthPolicy, ModelRunnerConnectionConfig, ModelRunnerConnectionResponse,
-    ModelRunnerEndpointConfig, ModelRunnerStatusResponse, POLICY_MR_MODELS_READ,
-    POLICY_MR_OPENAI_API_READ, POLICY_MR_QUEUE_READ, POLICY_MR_WIREGUARD_VPN_READ,
-    RegisteredOperator, ResidentModelStatus, WireGuardPeerSummary, build_connection_response,
-    build_status_snapshot, handle_mr_connection, handle_mr_status, redact_public_key_prefix,
+    ModelRunnerEndpointConfig, ModelRunnerStatusResponse, MtlsIntrospectionClient,
+    MtlsIntrospectionConfig, POLICY_MR_MODELS_READ, POLICY_MR_OPENAI_API_READ,
+    POLICY_MR_QUEUE_READ, POLICY_MR_UNREDACTED_READ, POLICY_MR_WIREGUARD_VPN_READ,
+    POLICY_SYSTEM_UNREDACTED_READ, RegisteredOperator, ResidentModelStatus, WireGuardPeerSummary,
+    build_connection_response, build_connection_response_with_redaction, build_status_snapshot,
+    build_status_snapshot_with_redaction, handle_mr_connection, handle_mr_status,
+    redact_public_key_prefix,
 };
 pub use openai::{OpenAiAdapter, audit_generated_tool_call};
 pub use server::{
