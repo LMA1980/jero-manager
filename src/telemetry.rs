@@ -27,8 +27,9 @@ use jero_core::affinity::{A100_CLUSTER_MASK, X100_CLUSTER_MASK};
 pub use mu_observable_ipc::{
     DeterministicSecretRedactor, IpcError as TelemetryIpcError, IpcHeader,
     MSG_TYPE_ARROW_OTEL_METRICS, MSG_TYPE_ARROW_OTEL_SPANS, MSG_TYPE_WAL_ACK, OtelMetricEntry,
-    OtelSpanEntry, TraceContext, WalBatchAck, create_fory_registry, decode_metric_batch,
-    decode_span_batch, encode_metric_batch, encode_span_batch, read_frame, write_frame,
+    OtelSpanEntry, REDACTED_PLACEHOLDER, SecretRedactor, TraceContext, WalBatchAck,
+    create_fory_registry, decode_metric_batch, decode_span_batch, encode_metric_batch,
+    encode_span_batch, read_frame, write_frame,
 };
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -61,6 +62,107 @@ pub const DEFAULT_MAX_BUFFERED_BATCHES: usize = 256;
 pub const DEFAULT_COLLECTOR_TIMEOUT: Duration = Duration::from_millis(250);
 
 static TELEMETRY_SPAN_SEED: AtomicU64 = AtomicU64::new(1);
+
+/// Scrubs cryptographic keys, tokens, PEM private keys, and WireGuard shared/private secrets from
+/// diagnostic strings unconditionally, regardless of `mr:unredacted.read` privileges.
+#[must_use]
+pub fn scrub_mr_diagnostic_secrets(input: &str) -> String {
+    let base = DeterministicSecretRedactor::new().redact(input);
+    redact_wireguard_key_assignments(&base)
+}
+
+fn redact_wireguard_key_assignments(input: &str) -> String {
+    const WG_SECRET_KEYS: &[&[u8]] = &[
+        b"wg_private_key",
+        b"wg_preshared_key",
+        b"preshared_key",
+        b"private_key",
+        b"shared_secret",
+        b"psk",
+    ];
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0;
+
+    'outer: while i < len {
+        for &key in WG_SECRET_KEYS {
+            let k_len = key.len();
+            if i + k_len < len && bytes[i..i + k_len].eq_ignore_ascii_case(key) {
+                let prev_ok =
+                    i == 0 || (!bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_');
+                if prev_ok {
+                    let mut after_key = i + k_len;
+                    // Support JSON-quoted keys such as `"private_key": "secret"`
+                    if after_key < len
+                        && (bytes[after_key] == b'"' || bytes[after_key] == b'\'')
+                        && i > 0
+                        && bytes[i - 1] == bytes[after_key]
+                    {
+                        after_key += 1;
+                        while after_key < len && bytes[after_key] == b' ' {
+                            after_key += 1;
+                        }
+                    }
+                    if after_key < len && (bytes[after_key] == b'=' || bytes[after_key] == b':') {
+                        let mut cursor = after_key + 1;
+                        while cursor < len && bytes[cursor] == b' ' {
+                            cursor += 1;
+                        }
+                        let quote =
+                            if cursor < len && (bytes[cursor] == b'"' || bytes[cursor] == b'\'') {
+                                let q = bytes[cursor];
+                                cursor += 1;
+                                Some(q)
+                            } else {
+                                None
+                            };
+
+                        out.push_str(&input[i..cursor]);
+                        if input[cursor..].starts_with(REDACTED_PLACEHOLDER) {
+                            out.push_str(REDACTED_PLACEHOLDER);
+                            cursor += REDACTED_PLACEHOLDER.len();
+                        } else {
+                            let val_start = cursor;
+                            if let Some(q) = quote {
+                                while cursor < len && bytes[cursor] != q {
+                                    cursor += 1;
+                                }
+                            } else {
+                                while cursor < len
+                                    && !bytes[cursor].is_ascii_whitespace()
+                                    && !matches!(
+                                        bytes[cursor],
+                                        b',' | b';' | b'&' | b'"' | b'\'' | b')' | b'}' | b']'
+                                    )
+                                {
+                                    cursor += 1;
+                                }
+                            }
+                            if cursor > val_start {
+                                out.push_str(REDACTED_PLACEHOLDER);
+                            }
+                        }
+                        if let Some(q) = quote
+                            && cursor < len
+                            && bytes[cursor] == q
+                        {
+                            out.push(q as char);
+                            cursor += 1;
+                        }
+                        i = cursor;
+                        continue 'outer;
+                    }
+                }
+            }
+        }
+        let ch = input[i..].chars().next().expect("valid UTF-8 boundary");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
 
 fn current_unix_nanos() -> i64 {
     SystemTime::now()
@@ -830,5 +932,26 @@ mod tests {
             assert_eq!(m.memlock_used_bytes, Some(64 * 1024));
             assert_eq!(m.memlock_limit_bytes, Some(BOUNDED_MEMLOCK_CEILING_BYTES));
         }
+    }
+
+    #[test]
+    fn test_scrub_mr_diagnostic_secrets_strips_crypto_and_wireguard_material() {
+        let raw = concat!(
+            "Authorization: Bearer top-secret-jwt ",
+            "private_key=wgPrivKey1234567890= ",
+            "\"preshared_key\": \"wgPskSecret987654==\" ",
+            "token=ghp_abc123XYZ ",
+            "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC\n-----END PRIVATE KEY-----"
+        );
+        let scrubbed = scrub_mr_diagnostic_secrets(raw);
+        assert!(!scrubbed.contains("top-secret-jwt"), "{scrubbed}");
+        assert!(!scrubbed.contains("wgPrivKey1234567890="), "{scrubbed}");
+        assert!(!scrubbed.contains("wgPskSecret987654=="), "{scrubbed}");
+        assert!(!scrubbed.contains("ghp_abc123XYZ"), "{scrubbed}");
+        assert!(
+            !scrubbed.contains("MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC"),
+            "{scrubbed}"
+        );
+        assert!(scrubbed.contains(REDACTED_PLACEHOLDER), "{scrubbed}");
     }
 }
