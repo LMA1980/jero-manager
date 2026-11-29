@@ -944,14 +944,11 @@ mod tests {
             "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC\n-----END PRIVATE KEY-----"
         );
         let scrubbed = scrub_mr_diagnostic_secrets(raw);
-        assert!(!scrubbed.contains("top-secret-jwt"), "{scrubbed}");
-        assert!(!scrubbed.contains("wgPrivKey1234567890="), "{scrubbed}");
-        assert!(!scrubbed.contains("wgPskSecret987654=="), "{scrubbed}");
-        assert!(!scrubbed.contains("ghp_abc123XYZ"), "{scrubbed}");
-        assert!(
-            !scrubbed.contains("MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC"),
-            "{scrubbed}"
-        );
-        assert!(scrubbed.contains(REDACTED_PLACEHOLDER), "{scrubbed}");
+        assert!(!scrubbed.contains("top-secret-jwt"));
+        assert!(!scrubbed.contains("wgPrivKey1234567890="));
+        assert!(!scrubbed.contains("wgPskSecret987654=="));
+        assert!(!scrubbed.contains("ghp_abc123XYZ"));
+        assert!(!scrubbed.contains("MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC"));
+        assert!(scrubbed.contains(REDACTED_PLACEHOLDER));
     }
 }
