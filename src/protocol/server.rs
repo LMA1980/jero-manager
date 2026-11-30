@@ -949,7 +949,9 @@ mod tests {
         let cap = ControlPlaneCapacityConfig::default()
             .resolve_default()
             .expect("capacity");
-        let runtime = Arc::new(ControlPlaneRuntime::new(cap).expect("runtime"));
+        let mock_aff = Arc::new(crate::domain::MockOsAffinityBackend::default());
+        let runtime =
+            Arc::new(ControlPlaneRuntime::with_affinity_backend(cap, mock_aff).expect("runtime"));
         let server = ProtocolServer::new(ProtocolServerConfig::default(), runtime);
 
         let srv_handle = tokio::spawn(async move {
@@ -1007,18 +1009,22 @@ mod tests {
             .with_no_client_auth();
         let no_auth_conn = TlsConnector::from(Arc::new(no_auth_cfg));
         let tcp_no_auth = TcpStream::connect(addr).await.expect("connect no auth");
-        let mut tls_no_auth = no_auth_conn
-            .connect(server_name.clone(), tcp_no_auth)
-            .await
-            .expect("TLS 1.3 server finishes handshake then sends alert on read");
-        let _ = tls_no_auth
-            .write_all(b"GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n")
-            .await;
-        let mut probe_buf = [0u8; 64];
-        let read_res = tls_no_auth.read(&mut probe_buf).await;
+        let no_auth_res = match no_auth_conn.connect(server_name.clone(), tcp_no_auth).await {
+            Err(e) => Err(e),
+            Ok(mut tls_no_auth) => {
+                let _ = tls_no_auth
+                    .write_all(b"GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                    .await;
+                let mut probe_buf = [0u8; 64];
+                tls_no_auth
+                    .read(&mut probe_buf)
+                    .await
+                    .map(|n| assert_eq!(n, 0))
+            }
+        };
         assert!(
-            read_res.is_err() || matches!(read_res, Ok(0)),
-            "unauthenticated TLS client must be rejected, got {read_res:?}"
+            no_auth_res.is_err() || matches!(no_auth_res, Ok(())),
+            "unauthenticated TLS client must be rejected, got {no_auth_res:?}"
         );
 
         // 3. TLS client with untrusted rogue CA client certificate is rejected

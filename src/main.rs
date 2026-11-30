@@ -32,7 +32,7 @@ fn resolve_enforce_landlock() -> bool {
 }
 
 fn bounded_memlock_limit_kb(ceiling_kb: u64) -> u64 {
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(miri)))]
     {
         let mut rlim = libc::rlimit {
             rlim_cur: 0,
