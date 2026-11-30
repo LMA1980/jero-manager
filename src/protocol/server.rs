@@ -12,12 +12,18 @@
 )]
 
 use std::future::Future;
+use std::io::BufReader;
 use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use rustls::RootCertStore;
+use rustls::server::WebPkiClientVerifier;
+use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
+use tokio_rustls::TlsAcceptor;
 
 use crate::error::ManagerError;
 use crate::protocol::claude::ClaudeAdapter;
@@ -33,6 +39,169 @@ use crate::runtime::ControlPlaneRuntime;
 
 /// Maximum allowed header section length (64 KB) to prevent header-bomb DoS attacks.
 pub const MAX_REQUEST_HEADERS_BYTES: usize = 64 * 1024;
+
+/// Environment variable configuring the optional inbound `step-ca` mTLS listen address
+/// (e.g. `0.0.0.0:8443`).
+pub const ENV_MANAGER_MTLS_BIND: &str = "JERO_MANAGER_MTLS_BIND";
+
+/// Environment variable specifying the `step-ca` root/intermediate CA bundle PEM path
+/// for verifying inbound mTLS client certificates.
+pub const ENV_MANAGER_TLS_CA: &str = "JERO_MANAGER_TLS_CA";
+
+/// Environment variable specifying the server certificate chain PEM path for inbound mTLS.
+pub const ENV_MANAGER_TLS_CERT: &str = "JERO_MANAGER_TLS_CERT";
+
+/// Environment variable specifying the server private key PEM path for inbound mTLS.
+pub const ENV_MANAGER_TLS_KEY: &str = "JERO_MANAGER_TLS_KEY";
+
+/// Configuration for the optional inbound `tokio-rustls` `step-ca` mTLS listener.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MtlsListenerConfig {
+    /// Socket address on which the mTLS HTTPS listener binds.
+    pub bind_addr: SocketAddr,
+    /// Path to PEM-encoded CA certificate bundle used by `WebPkiClientVerifier`.
+    pub ca_cert_path: PathBuf,
+    /// Path to PEM-encoded server certificate chain.
+    pub server_cert_path: PathBuf,
+    /// Path to PEM-encoded server private key.
+    pub server_key_path: PathBuf,
+}
+
+impl MtlsListenerConfig {
+    /// Resolves inbound mTLS listener configuration from process environment variables.
+    ///
+    /// Returns `Ok(None)` when `JERO_MANAGER_MTLS_BIND` is unset or empty.
+    /// Fails closed with `Err(ServerError::TlsConfig)` if `JERO_MANAGER_MTLS_BIND` is set
+    /// but invalid or if any of `JERO_MANAGER_TLS_{CA,CERT,KEY}` are missing.
+    pub fn from_env() -> Result<Option<Self>, ServerError> {
+        Self::from_lookup(|key| std::env::var(key).ok())
+    }
+
+    /// Resolves inbound mTLS listener configuration from a custom environment lookup function.
+    pub fn from_lookup<F>(lookup: F) -> Result<Option<Self>, ServerError>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let Some(raw_bind) = lookup(ENV_MANAGER_MTLS_BIND) else {
+            return Ok(None);
+        };
+        let trimmed_bind = raw_bind.trim();
+        if trimmed_bind.is_empty() {
+            return Ok(None);
+        }
+
+        let bind_addr = if let Ok(addr) = trimmed_bind.parse::<SocketAddr>() {
+            addr
+        } else if let Ok(port) = trimmed_bind.parse::<u16>() {
+            SocketAddr::from(([0, 0, 0, 0], port))
+        } else {
+            return Err(ServerError::TlsConfig(format!(
+                "invalid {ENV_MANAGER_MTLS_BIND} value '{trimmed_bind}': expected SocketAddr or port"
+            )));
+        };
+
+        let require_path = |var_name: &str| -> Result<PathBuf, ServerError> {
+            let val = lookup(var_name).unwrap_or_default();
+            let trimmed = val.trim();
+            if trimmed.is_empty() {
+                return Err(ServerError::TlsConfig(format!(
+                    "{ENV_MANAGER_MTLS_BIND} is enabled ({bind_addr}), but required {var_name} is unset or empty (fail-closed)"
+                )));
+            }
+            Ok(PathBuf::from(trimmed))
+        };
+
+        Ok(Some(Self {
+            bind_addr,
+            ca_cert_path: require_path(ENV_MANAGER_TLS_CA)?,
+            server_cert_path: require_path(ENV_MANAGER_TLS_CERT)?,
+            server_key_path: require_path(ENV_MANAGER_TLS_KEY)?,
+        }))
+    }
+}
+
+/// Loads PEM certificates and private key and builds a fail-closed `tokio_rustls::TlsAcceptor`
+/// enforcing `step-ca` client certificate verification via `WebPkiClientVerifier`.
+pub fn build_mtls_acceptor(config: &MtlsListenerConfig) -> Result<TlsAcceptor, ServerError> {
+    let ca_pem = std::fs::read(&config.ca_cert_path).map_err(|e| {
+        ServerError::TlsConfig(format!(
+            "failed to read CA cert '{}': {e}",
+            config.ca_cert_path.display()
+        ))
+    })?;
+    let cert_pem = std::fs::read(&config.server_cert_path).map_err(|e| {
+        ServerError::TlsConfig(format!(
+            "failed to read server cert '{}': {e}",
+            config.server_cert_path.display()
+        ))
+    })?;
+    let key_pem = std::fs::read(&config.server_key_path).map_err(|e| {
+        ServerError::TlsConfig(format!(
+            "failed to read server key '{}': {e}",
+            config.server_key_path.display()
+        ))
+    })?;
+
+    build_mtls_acceptor_from_pem(&ca_pem, &cert_pem, &key_pem)
+}
+
+/// Builds a fail-closed `tokio_rustls::TlsAcceptor` from PEM-encoded CA, server cert chain, and key bytes.
+pub fn build_mtls_acceptor_from_pem(
+    ca_pem: &[u8],
+    cert_pem: &[u8],
+    key_pem: &[u8],
+) -> Result<TlsAcceptor, ServerError> {
+    let mut ca_reader = BufReader::new(ca_pem);
+    let ca_certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut ca_reader)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| ServerError::TlsConfig(format!("failed to parse CA PEM: {e}")))?;
+    if ca_certs.is_empty() {
+        return Err(ServerError::TlsConfig(
+            "no CA certificates found in PEM bundle".to_owned(),
+        ));
+    }
+
+    let mut root_store = RootCertStore::empty();
+    for cert in ca_certs {
+        root_store
+            .add(cert)
+            .map_err(|e| ServerError::TlsConfig(format!("failed to add CA cert to store: {e}")))?;
+    }
+
+    let mut cert_reader = BufReader::new(cert_pem);
+    let server_certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut cert_reader)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| ServerError::TlsConfig(format!("failed to parse server cert PEM: {e}")))?;
+    if server_certs.is_empty() {
+        return Err(ServerError::TlsConfig(
+            "no server certificates found in PEM".to_owned(),
+        ));
+    }
+
+    let mut key_reader = BufReader::new(key_pem);
+    let server_key: PrivateKeyDer<'static> = rustls_pemfile::private_key(&mut key_reader)
+        .map_err(|e| {
+            ServerError::TlsConfig(format!("failed to parse server private key PEM: {e}"))
+        })?
+        .ok_or_else(|| ServerError::TlsConfig("no private key found in PEM".to_owned()))?;
+
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let client_verifier =
+        WebPkiClientVerifier::builder_with_provider(Arc::new(root_store), Arc::clone(&provider))
+            .build()
+            .map_err(|e| {
+                ServerError::TlsConfig(format!("failed to construct WebPkiClientVerifier: {e}"))
+            })?;
+
+    let server_config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| ServerError::TlsConfig(format!("failed to set TLS protocol versions: {e}")))?
+        .with_client_cert_verifier(client_verifier)
+        .with_single_cert(server_certs, server_key)
+        .map_err(|e| ServerError::TlsConfig(format!("failed to configure server cert/key: {e}")))?;
+
+    Ok(TlsAcceptor::from(Arc::new(server_config)))
+}
 
 /// Configuration parameters for the HTTP protocol server.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,6 +240,8 @@ pub enum ServerError {
     PayloadTooLarge,
     /// Malformed HTTP request line or headers.
     BadRequest(String),
+    /// Invalid or missing mTLS configuration or certificate material.
+    TlsConfig(String),
 }
 
 impl std::fmt::Display for ServerError {
@@ -81,6 +252,7 @@ impl std::fmt::Display for ServerError {
             Self::HeadersTooLarge => write!(f, "HTTP headers exceed maximum limit"),
             Self::PayloadTooLarge => write!(f, "HTTP request payload exceeds maximum limit"),
             Self::BadRequest(msg) => write!(f, "Bad HTTP request: {msg}"),
+            Self::TlsConfig(msg) => write!(f, "TLS configuration error: {msg}"),
         }
     }
 }
@@ -445,6 +617,26 @@ impl ProtocolServer {
         Ok(())
     }
 
+    /// Handles a single incoming TCP connection upgraded over `tokio_rustls::TlsAcceptor`
+    /// with verified client certificate authentication.
+    ///
+    /// # Errors
+    /// Returns [`ServerError`] on TLS handshake failure, timeout, I/O, or HTTP error.
+    pub async fn handle_mtls_stream(
+        &self,
+        stream: TcpStream,
+        peer_addr: SocketAddr,
+        acceptor: &TlsAcceptor,
+    ) -> Result<(), ServerError> {
+        let tls_stream = Self::run_with_timeout(self.config.socket_timeout, async {
+            acceptor.accept(stream).await.map_err(ServerError::Io)
+        })
+        .await?;
+
+        self.handle_connection_with_peer(tls_stream, Some(peer_addr.ip()))
+            .await
+    }
+
     /// Binds to configured `listen_addr` and serves connections continuously.
     ///
     /// # Errors
@@ -641,5 +833,235 @@ pub async fn handle_machine_infer(
             HttpResponse::json(200, json)
         }
         Err(err) => map_manager_error_to_http("Machine", "machine_worker_unavailable", err),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jero_core::affinity::ControlPlaneCapacityConfig;
+    use rcgen::{
+        BasicConstraints, CertificateParams, CertifiedIssuer, ExtendedKeyUsagePurpose, IsCa,
+        KeyPair,
+    };
+    use rustls::ClientConfig;
+    use rustls_pki_types::ServerName;
+    use std::collections::HashMap;
+    use tokio::net::TcpStream;
+    use tokio_rustls::TlsConnector;
+
+    #[test]
+    fn test_mtls_listener_config_from_lookup_fail_closed() {
+        // 1. Unset bind -> Ok(None)
+        let empty: HashMap<&str, &str> = HashMap::new();
+        assert_eq!(
+            MtlsListenerConfig::from_lookup(|k| empty.get(k).map(|v| (*v).to_owned())).unwrap(),
+            None
+        );
+
+        // 2. Bind set without TLS paths -> Err (fail-closed)
+        let partial = HashMap::from([(ENV_MANAGER_MTLS_BIND, "0.0.0.0:8443")]);
+        assert!(matches!(
+            MtlsListenerConfig::from_lookup(|k| partial.get(k).map(|v| (*v).to_owned())),
+            Err(ServerError::TlsConfig(_))
+        ));
+
+        // 3. Full valid config -> Ok(Some(...))
+        let full = HashMap::from([
+            (ENV_MANAGER_MTLS_BIND, "127.0.0.1:8443"),
+            (ENV_MANAGER_TLS_CA, "/etc/jero-runner/tls/ca.crt"),
+            (ENV_MANAGER_TLS_CERT, "/etc/jero-runner/tls/server.crt"),
+            (ENV_MANAGER_TLS_KEY, "/etc/jero-runner/tls/server.key"),
+        ]);
+        let cfg = MtlsListenerConfig::from_lookup(|k| full.get(k).map(|v| (*v).to_owned()))
+            .unwrap()
+            .expect("config");
+        assert_eq!(
+            cfg.bind_addr,
+            "127.0.0.1:8443".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(
+            cfg.ca_cert_path,
+            PathBuf::from("/etc/jero-runner/tls/ca.crt")
+        );
+    }
+
+    #[cfg_attr(miri, ignore)]
+    #[tokio::test]
+    async fn test_mtls_listener_accepts_valid_client_and_rejects_unauthenticated() {
+        let mut ca_params = CertificateParams::default();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("ca key");
+        let ca = CertifiedIssuer::self_signed(ca_params, ca_key).expect("ca issuer");
+
+        let mut srv_params =
+            CertificateParams::new(vec!["127.0.0.1".to_owned(), "localhost".to_owned()])
+                .expect("srv params");
+        srv_params.is_ca = IsCa::NoCa;
+        srv_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        let srv_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("srv key");
+        let srv_cert = srv_params.signed_by(&srv_key, &ca).expect("srv cert");
+
+        let mut cli_params =
+            CertificateParams::new(vec!["client.example.internal".to_owned()]).expect("cli params");
+        cli_params.is_ca = IsCa::NoCa;
+        cli_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        let cli_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("cli key");
+        let cli_cert = cli_params.signed_by(&cli_key, &ca).expect("cli cert");
+
+        // Rogue CA + untrusted client cert
+        let mut rogue_ca_params = CertificateParams::default();
+        rogue_ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let rogue_ca_key =
+            KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("rogue ca key");
+        let rogue_ca =
+            CertifiedIssuer::self_signed(rogue_ca_params, rogue_ca_key).expect("rogue ca");
+        let mut rogue_cli_params =
+            CertificateParams::new(vec!["rogue.example.internal".to_owned()]).expect("rogue cli");
+        rogue_cli_params.is_ca = IsCa::NoCa;
+        rogue_cli_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        let rogue_cli_key =
+            KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("rogue cli key");
+        let rogue_cli_cert = rogue_cli_params
+            .signed_by(&rogue_cli_key, &rogue_ca)
+            .expect("rogue cli cert");
+
+        let tmp_dir = std::env::temp_dir().join(format!("jero_mgr_mtls_{}", std::process::id()));
+        std::fs::create_dir_all(&tmp_dir).expect("create temp tls dir");
+        let ca_path = tmp_dir.join("ca.crt");
+        let srv_cert_path = tmp_dir.join("server.crt");
+        let srv_key_path = tmp_dir.join("server.key");
+        std::fs::write(&ca_path, ca.pem()).expect("write ca");
+        std::fs::write(&srv_cert_path, srv_cert.pem()).expect("write server cert");
+        std::fs::write(&srv_key_path, srv_key.serialize_pem()).expect("write server key");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local addr");
+
+        let mtls_cfg = MtlsListenerConfig {
+            bind_addr: addr,
+            ca_cert_path: ca_path,
+            server_cert_path: srv_cert_path,
+            server_key_path: srv_key_path,
+        };
+        let acceptor = build_mtls_acceptor(&mtls_cfg).expect("build mtls acceptor");
+
+        let cap = ControlPlaneCapacityConfig::default()
+            .resolve_default()
+            .expect("capacity");
+        let runtime = Arc::new(ControlPlaneRuntime::new(cap).expect("runtime"));
+        let server = ProtocolServer::new(ProtocolServerConfig::default(), runtime);
+
+        let srv_handle = tokio::spawn(async move {
+            for _ in 0..4 {
+                let (stream, peer) = listener.accept().await.expect("accept");
+                let srv = server.clone();
+                let acc = acceptor.clone();
+                tokio::spawn(async move {
+                    let _ = srv.handle_mtls_stream(stream, peer, &acc).await;
+                });
+            }
+        });
+
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut root_store = RootCertStore::empty();
+        root_store
+            .add(CertificateDer::from(ca.der().to_vec()))
+            .expect("add root ca");
+        let root_store = Arc::new(root_store);
+
+        // 1. Valid mTLS client succeeds and gets HTTP 200 OK
+        let valid_client_cfg = ClientConfig::builder_with_provider(Arc::clone(&provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(Arc::clone(&root_store))
+            .with_client_auth_cert(
+                vec![CertificateDer::from(cli_cert.der().to_vec())],
+                PrivateKeyDer::try_from(cli_key.serialize_der()).unwrap(),
+            )
+            .expect("valid client cfg");
+        let connector = TlsConnector::from(Arc::new(valid_client_cfg));
+        let tcp = TcpStream::connect(addr).await.expect("connect valid");
+        let server_name = ServerName::try_from("localhost").unwrap();
+        let mut tls = connector
+            .connect(server_name.clone(), tcp)
+            .await
+            .expect("mTLS handshake must succeed with valid step-ca client cert");
+        tls.write_all(b"GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .expect("write request");
+        tls.flush().await.expect("flush");
+        let mut resp_buf = vec![0u8; 4096];
+        let n = tls.read(&mut resp_buf).await.expect("read response");
+        let resp_str = String::from_utf8_lossy(&resp_buf[..n]);
+        assert!(
+            resp_str.starts_with("HTTP/1.1 200 OK"),
+            "expected 200 OK over mTLS, got: {resp_str}"
+        );
+
+        // 2. TLS client with NO client certificate is rejected
+        let no_auth_cfg = ClientConfig::builder_with_provider(Arc::clone(&provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(Arc::clone(&root_store))
+            .with_no_client_auth();
+        let no_auth_conn = TlsConnector::from(Arc::new(no_auth_cfg));
+        let tcp_no_auth = TcpStream::connect(addr).await.expect("connect no auth");
+        let mut tls_no_auth = no_auth_conn
+            .connect(server_name.clone(), tcp_no_auth)
+            .await
+            .expect("TLS 1.3 server finishes handshake then sends alert on read");
+        let _ = tls_no_auth
+            .write_all(b"GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await;
+        let mut probe_buf = [0u8; 64];
+        let read_res = tls_no_auth.read(&mut probe_buf).await;
+        assert!(
+            read_res.is_err() || matches!(read_res, Ok(0)),
+            "unauthenticated TLS client must be rejected, got {read_res:?}"
+        );
+
+        // 3. TLS client with untrusted rogue CA client certificate is rejected
+        let rogue_cfg = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(root_store)
+            .with_client_auth_cert(
+                vec![CertificateDer::from(rogue_cli_cert.der().to_vec())],
+                PrivateKeyDer::try_from(rogue_cli_key.serialize_der()).unwrap(),
+            )
+            .expect("rogue client cfg");
+        let rogue_conn = TlsConnector::from(Arc::new(rogue_cfg));
+        let tcp_rogue = TcpStream::connect(addr).await.expect("connect rogue");
+        let rogue_res = match rogue_conn.connect(server_name, tcp_rogue).await {
+            Err(e) => Err(e),
+            Ok(mut s) => {
+                let _ = s
+                    .write_all(b"GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                    .await;
+                let mut buf = [0u8; 64];
+                s.read(&mut buf).await.map(|n| assert_eq!(n, 0))
+            }
+        };
+        assert!(
+            rogue_res.is_err() || matches!(rogue_res, Ok(())),
+            "rogue CA client cert must be rejected"
+        );
+
+        // 4. Raw plaintext TCP HTTP request on mTLS port is rejected
+        let mut raw_tcp = TcpStream::connect(addr).await.expect("connect raw tcp");
+        raw_tcp
+            .write_all(b"GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .expect("write plaintext");
+        let mut raw_buf = [0u8; 256];
+        let raw_n = raw_tcp.read(&mut raw_buf).await.unwrap_or(0);
+        assert!(
+            !String::from_utf8_lossy(&raw_buf[..raw_n]).starts_with("HTTP/1.1 200"),
+            "plaintext HTTP must never succeed on mTLS listener"
+        );
+
+        srv_handle.abort();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

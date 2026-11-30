@@ -1516,6 +1516,9 @@ impl WorkerSupervisor {
         // If a worker with this model_id already exists, cleanly tear it down first
         if let Some(mut existing) = self.workers.remove(&placement.model_id) {
             let _ = existing.shutdown(false);
+            let _ = self
+                .domain_controller
+                .remove_worker_domain(&placement.model_id);
         }
 
         let (child, stream) =
@@ -1762,12 +1765,34 @@ impl WorkerSupervisor {
         )
     }
 
-    /// Shuts down and unregisters all supervised workers cleanly.
+    /// Shuts down a single supervised worker by `model_id` and tears down its
+    /// delegated cgroup v2 leaf domain (`cgroup.kill` + `rmdir`).
+    ///
+    /// # Errors
+    /// Returns [`ManagerError::ModelNotFound`] if no worker is registered for `model_id`,
+    /// or [`ManagerError`] if worker shutdown or cgroup teardown fails.
+    pub fn shutdown_worker(&mut self, model_id: &str, graceful: bool) -> Result<(), ManagerError> {
+        let mut worker = self
+            .workers
+            .remove(model_id)
+            .ok_or_else(|| ManagerError::ModelNotFound(model_id.to_owned()))?;
+        let shutdown_res = worker.shutdown(graceful);
+        let domain_res = self.domain_controller.remove_worker_domain(model_id);
+        shutdown_res?;
+        domain_res
+    }
+
+    /// Shuts down and unregisters all supervised workers cleanly, removing their
+    /// delegated cgroup v2 worker domains.
     pub fn shutdown_all(&mut self) {
+        let model_ids: Vec<String> = self.workers.keys().cloned().collect();
         for worker in self.workers.values_mut() {
             let _ = worker.shutdown(true);
         }
         self.workers.clear();
+        for model_id in model_ids {
+            let _ = self.domain_controller.remove_worker_domain(&model_id);
+        }
     }
 }
 

@@ -508,6 +508,10 @@ fn test_sub_issue_76_non_terminating_signals_preserve_worker_stream_and_liveness
 struct PanickingOsAffinityBackend;
 
 impl jero_manager::OsAffinityBackend for PanickingOsAffinityBackend {
+    fn register_ai_thread(&self, _pid: u32, _mask: u64) -> Result<bool, ManagerError> {
+        Ok(false)
+    }
+
     fn set_affinity(&self, _pid: u32, _mask: u64) -> Result<(), ManagerError> {
         panic!("simulated panic inside affinity backend during thread initialization");
     }
