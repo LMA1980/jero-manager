@@ -47,8 +47,10 @@ pub use mr_endpoints::{
 };
 pub use openai::{OpenAiAdapter, audit_generated_tool_call};
 pub use server::{
-    MAX_REQUEST_HEADERS_BYTES, ProtocolServer, ProtocolServerConfig, ServerError,
-    handle_guardrail_evaluate, handle_machine_infer,
+    ENV_MANAGER_MTLS_BIND, ENV_MANAGER_TLS_CA, ENV_MANAGER_TLS_CERT, ENV_MANAGER_TLS_KEY,
+    MAX_REQUEST_HEADERS_BYTES, MtlsListenerConfig, ProtocolServer, ProtocolServerConfig,
+    ServerError, build_mtls_acceptor, build_mtls_acceptor_from_pem, handle_guardrail_evaluate,
+    handle_machine_infer,
 };
 pub use types::{
     AudioTranscriptionFormat, AudioTranscriptionRequest, AudioTranscriptionResponse,

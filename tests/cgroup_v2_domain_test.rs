@@ -638,16 +638,16 @@ fn test_cgroup_v2_subtree_control_intermediate_ancestors() {
         .expect("worker placement");
     assert!(outcome.mode.is_cgroup_v2());
 
-    // Verify intermediate cgroup subtree_control has +cpuset enabled
+    // Verify intermediate cgroup subtree_control has +cpuset +memory +pids enabled
     assert_eq!(
         fs.written_file("/mock/cgroup/engines/cgroup.subtree_control")
             .as_deref(),
-        Some("+cpuset\n")
+        Some("+cpuset +memory +pids\n")
     );
     assert_eq!(
         fs.written_file("/mock/cgroup/cgroup.subtree_control")
             .as_deref(),
-        Some("+cpuset\n")
+        Some("+cpuset +memory +pids\n")
     );
 
     // Verify strictly TOP-DOWN write order: root ancestor -> engines ancestor -> leaf cpuset -> leaf procs
