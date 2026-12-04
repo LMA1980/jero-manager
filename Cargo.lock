@@ -61,7 +61,6 @@ checksum = "3019c0b8d883a8a17df3129e417ef463c087807d245e8881a31d583dee1c0519"
 dependencies = [
  "cfg-if",
  "const-random",
- "getrandom 0.3.4",
  "getrandom 0.4.3",
  "once_cell",
  "version_check",
@@ -1542,7 +1541,7 @@ dependencies = [
 [[package]]
 name = "jero-arch-mistral"
 version = "0.1.0"
-source = "git+https://github.com/LMA1980/jero-arch-mistral.git?branch=main#ebee3badcdee4c9572910913479d77563a676e63"
+source = "git+https://github.com/LMA1980/jero-arch-mistral.git?branch=main#2d02a52d5e5efc9c4e94ae57484f1bdc082c553b"
 dependencies = [
  "jero-core",
  "rayon",
@@ -1551,7 +1550,7 @@ dependencies = [
 [[package]]
 name = "jero-arch-qwen"
 version = "0.1.0"
-source = "git+https://github.com/LMA1980/jero-arch-qwen.git?branch=main#d0d51f2551999aa74abc4eadce83f4d05e80c1fa"
+source = "git+https://github.com/LMA1980/jero-arch-qwen.git?branch=main#251664a691976a544900ad95bb149c259274bbd8"
 dependencies = [
  "jero-core",
  "jero-kernels-rvv",
@@ -1597,7 +1596,7 @@ dependencies = [
 [[package]]
 name = "jero-kernels-rvv"
 version = "0.1.0"
-source = "git+https://github.com/LMA1980/jero-kernels-rvv.git?branch=main#af13d6ac2b23b0a775bb2fee87bcd9a522fd1a2e"
+source = "git+https://github.com/LMA1980/jero-kernels-rvv.git?branch=main#8ce82cf54ecbd1fee90c4fc994f8b9e85803580d"
 dependencies = [
  "jero-core",
  "rayon",
@@ -1660,7 +1659,7 @@ dependencies = [
 [[package]]
 name = "jero-tokenizer"
 version = "0.1.0"
-source = "git+https://github.com/LMA1980/jero-tokenizer.git?branch=main#e69f12f693402b6a3b43ae95fc8ca025455afda9"
+source = "git+https://github.com/LMA1980/jero-tokenizer.git?branch=main#28bd6ef4c41c00e43d5e60025a65ee2deb0bbcd6"
 dependencies = [
  "jero-core",
  "regex",
