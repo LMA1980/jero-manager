@@ -368,7 +368,11 @@ impl ProtocolServer {
 
         if req.method == "GET" && (path == "/v1/models" || path == "/models") {
             OpenAiAdapter::handle_models(&self.runtime)
-        } else if path == "/v1/chat/completions" || path == "/chat/completions" {
+        } else if path == "/v1/chat/completions"
+            || path == "/chat/completions"
+            || path == "/v1/completions"
+            || path == "/completions"
+        {
             OpenAiAdapter::handle_http(req, Arc::clone(&self.runtime)).await
         } else if path == "/v1/messages" || path == "/messages" {
             ClaudeAdapter::handle_http(req, Arc::clone(&self.runtime)).await

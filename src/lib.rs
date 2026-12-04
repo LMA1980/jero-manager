@@ -64,7 +64,8 @@ pub use protocol::{
     ModelRunnerConnectionConfig, ModelRunnerConnectionResponse, ModelRunnerEndpointConfig,
     ModelRunnerStatusResponse, MtlsIntrospectionClient, MtlsIntrospectionConfig, OpenAiAdapter,
     OpenAiChatRequest, OpenAiChatResponse, OpenAiChoice, OpenAiChunkChoice, OpenAiChunkDelta,
-    OpenAiChunkResponse, OpenAiEmbeddingDatum, OpenAiEmbeddingEncodingFormat, OpenAiEmbeddingInput,
+    OpenAiChunkResponse, OpenAiCompletionChoice, OpenAiCompletionRequest, OpenAiCompletionResponse,
+    OpenAiEmbeddingDatum, OpenAiEmbeddingEncodingFormat, OpenAiEmbeddingInput,
     OpenAiEmbeddingRequest, OpenAiEmbeddingResponse, OpenAiEmbeddingUsage, OpenAiEmbeddingVector,
     OpenAiErrorDetails, OpenAiErrorResponse, OpenAiFunction, OpenAiFunctionCall, OpenAiMessage,
     OpenAiResponseMessage, OpenAiStop, OpenAiTool, OpenAiToolCall, OpenAiUsage,
@@ -126,14 +127,15 @@ pub use prefix::{
     PrefixMatchResult, PrefixRadixIndex,
 };
 pub use prompt::{
-    ChatTemplate, DORY_BOS_TOKEN, DORY_EOS_TOKEN, DORY_MEDIUM_REASONING_SUFFIX, DetokenizeStep,
-    FUNCTION_GEMMA_CALL_END, FUNCTION_GEMMA_CALL_START, GgufTokenizer, IncrementalStopDetector,
+    ChatMessage, ChatTemplate, ChatTemplateKind, ChatTemplateOptions, DORY_BOS_TOKEN,
+    DORY_EOS_TOKEN, DORY_MEDIUM_REASONING_SUFFIX, DetokenizeStep, FUNCTION_GEMMA_CALL_END,
+    FUNCTION_GEMMA_CALL_START, GgufTokenizer, HfEncoding, HfTokenizer, IncrementalStopDetector,
     OCTOPUS_NEXA_END_TOKEN, PreparedPrompt, PromptOrchestrator, PromptPreparationRequest,
     SimpleTokenizer, SpecialTokens, StreamingDetokenizer, TokenType, Tokenizer,
     XLAM_TOOL_CALL_TOKEN, evaluate_stop_token, format_chat_prompt, format_dory_chatml_prompt,
-    format_functiongemma_prompt, format_octopus_prompt, format_symbolic_machine_state,
-    format_xlam_prompt, is_functional_action_token, normalize_guardrail_input,
-    resolve_dory_loop_budget, validate_and_tokenize,
+    format_functiongemma_prompt, format_octopus_prompt, format_qwen3_messages,
+    format_symbolic_machine_state, format_xlam_prompt, is_functional_action_token,
+    normalize_guardrail_input, resolve_dory_loop_budget, validate_and_tokenize,
 };
 pub use queue::{
     AdmissionQueueConfig, AdmissionQueueManager, DEFAULT_ESTIMATED_PASS_LATENCY_MS,

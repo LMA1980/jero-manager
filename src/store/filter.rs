@@ -58,16 +58,26 @@ static BUILTIN_RECIPES: LazyLock<RwLock<HashMap<String, RecipeDescriptor>>> = La
     ];
 
     // 2. Qwen family recipes (ChatML) & DeepSeek2 (ADR-023)
+    let qwen_chatml_template = ChatTemplate::new(Some(
+        "<|im_start|>user\n<|im_end|>\n<|im_start|>assistant\n".to_owned(),
+    ));
     let qwen3_template = ChatTemplate::new(Some(
-        "<|im_start|>user\n{{prompt}}<|im_end|>\n<|im_start|>assistant\n".to_owned(),
+        "<|im_start|>user\n<|im_end|>\n<|im_start|>assistant\n{% if enable_thinking is defined %}{% endif %}"
+            .to_owned(),
     ));
     let qwen3_stop = SpecialTokens {
         stop_tokens: vec![151_643, 151_645], // <|endoftext|>, <|im_end|>
         eot_token_id: Some(151_645),
+        stop_sequences: vec!["<|im_end|>".to_owned(), "<|endoftext|>".to_owned()],
         ..Default::default()
     };
 
     for arch in ["qwen2", "qwen3", "qwen3moe", "qwen35", "qwen35moe"] {
+        let tmpl = if arch == "qwen3" || arch == "qwen3moe" {
+            qwen3_template.clone()
+        } else {
+            qwen_chatml_template.clone()
+        };
         map.insert(
             format!("{arch}@1.0.0"),
             RecipeDescriptor {
@@ -75,14 +85,15 @@ static BUILTIN_RECIPES: LazyLock<RwLock<HashMap<String, RecipeDescriptor>>> = La
                 recipe_version: "1.0.0",
                 supported_quants: qwen_deepseek_quants,
                 target_layouts: &["native", "ime_tile_8x16"],
-                default_chat_template: Some(qwen3_template.clone()),
+                default_chat_template: Some(tmpl),
                 special_tokens: Some(qwen3_stop.clone()),
             },
         );
     }
 
-    let deepseek2_template =
-        ChatTemplate::new(Some("<｜User｜>{{prompt}}<｜Assistant｜>".to_owned()));
+    let deepseek2_template = ChatTemplate::new(Some(
+        "<\u{FF5C}User\u{FF5C}><\u{FF5C}Assistant\u{FF5C}>".to_owned(),
+    ));
     let deepseek2_stop = SpecialTokens {
         stop_tokens: vec![1, 100_001],
         eot_token_id: Some(100_001),
@@ -100,13 +111,14 @@ static BUILTIN_RECIPES: LazyLock<RwLock<HashMap<String, RecipeDescriptor>>> = La
         },
     );
 
-    // 3. Llama base recipe (ADR-023)
+    // 3. Llama & Granite-3 instruct base recipes (ADR-023)
     let llama_template = ChatTemplate::new(Some(
-        "<|start_header_id|>user<|end_header_id|>\n\n{{prompt}}<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n".to_owned(),
+        "<|start_header_id|>user<|end_header_id|>\n\n<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n".to_owned(),
     ));
     let llama_stop = SpecialTokens {
         stop_tokens: vec![128_001, 128_009], // <|end_of_text|>, <|eot_id|>
         eot_token_id: Some(128_009),
+        stop_sequences: vec!["<|eot_id|>".to_owned(), "<|end_of_text|>".to_owned()],
         ..Default::default()
     };
 
@@ -122,11 +134,36 @@ static BUILTIN_RECIPES: LazyLock<RwLock<HashMap<String, RecipeDescriptor>>> = La
         },
     );
 
+    let granite_instruct_template = ChatTemplate::new(Some(
+        "<|start_of_role|>user<|end_of_role|><|end_of_text|>\n<|start_of_role|>assistant<|end_of_role|>\n".to_owned(),
+    ));
+    let granite_instruct_stop = SpecialTokens {
+        bos_token_id: Some(0),
+        eos_token_id: Some(0),
+        stop_tokens: vec![0, 2],
+        stop_sequences: vec!["<|end_of_text|>".to_owned()],
+        ..Default::default()
+    };
+    map.insert(
+        "granite3@1.0.0".to_owned(),
+        RecipeDescriptor {
+            architecture_id: "granite3",
+            recipe_version: "1.0.0",
+            supported_quants: &[
+                "Q4_0", "Q4_K_M", "Q5_K", "Q6_K", "Q8_0", "F32", "F16", "BF16",
+            ],
+            target_layouts: &["native", "ime_tile_8x16"],
+            default_chat_template: Some(granite_instruct_template),
+            special_tokens: Some(granite_instruct_stop),
+        },
+    );
+
     // 4. Mistral base recipe (ADR-023)
-    let mistral_template = ChatTemplate::new(Some("[INST] {{prompt}} [/INST]".to_owned()));
+    let mistral_template = ChatTemplate::new(Some("[INST]  [/INST]".to_owned()));
     let mistral_stop = SpecialTokens {
         stop_tokens: vec![2], // </s>
         eot_token_id: Some(2),
+        stop_sequences: vec!["</s>".to_owned()],
         ..Default::default()
     };
 
@@ -155,13 +192,12 @@ static BUILTIN_RECIPES: LazyLock<RwLock<HashMap<String, RecipeDescriptor>>> = La
         },
     );
 
-    // 6. Phi-3 base recipe (ADR-023)
-    let phi3_template = ChatTemplate::new(Some(
-        "<|user|>\n{{prompt}}<|end|>\n<|assistant|>\n".to_owned(),
-    ));
+    // 6. Phi-3 & Phi-4 base recipes (ADR-023)
+    let phi3_template = ChatTemplate::new(Some("<|user|>\n<|end|>\n<|assistant|>\n".to_owned()));
     let phi3_stop = SpecialTokens {
         stop_tokens: vec![32000, 32007], // <|endoftext|>, <|end|>
         eot_token_id: Some(32007),
+        stop_sequences: vec!["<|end|>".to_owned(), "<|endoftext|>".to_owned()],
         ..Default::default()
     };
 
@@ -177,55 +213,60 @@ static BUILTIN_RECIPES: LazyLock<RwLock<HashMap<String, RecipeDescriptor>>> = La
         },
     );
 
-    // 7. BitNet base recipe (ADR-023, ADR-024, ADR-037)
-    let bitnet_template = ChatTemplate::new(Some(
-        "<|im_start|>user\n{{prompt}}<|im_end|>\n<|im_start|>assistant\n".to_owned(),
+    let phi4_template = ChatTemplate::new(Some(
+        "<|im_start|>user<|im_sep|><|im_end|><|im_start|>assistant<|im_sep|>".to_owned(),
     ));
-    let bitnet_stop = SpecialTokens {
-        stop_tokens: vec![2, 32000],
-        eot_token_id: Some(2),
+    let phi4_stop = SpecialTokens {
+        eos_token_id: Some(100_257),
+        eot_token_id: Some(100_265),
+        stop_tokens: vec![100_257, 100_265],
+        stop_sequences: vec!["<|im_end|>".to_owned(), "<|endoftext|>".to_owned()],
         ..Default::default()
     };
-
     map.insert(
-        "bitnet@1.0.0".to_owned(),
+        "phi4@1.0.0".to_owned(),
         RecipeDescriptor {
-            architecture_id: "bitnet",
+            architecture_id: "phi4",
             recipe_version: "1.0.0",
-            supported_quants: &["TQ1_0", "TQ2_0", "Q8_0", "F16", "BF16"],
+            supported_quants: &["Q4_K_M", "Q8_0", "Q6_K", "F32", "F16", "BF16"],
             target_layouts: &["native", "ime_tile_8x16"],
-            default_chat_template: Some(bitnet_template.clone()),
-            special_tokens: Some(bitnet_stop.clone()),
+            default_chat_template: Some(phi4_template),
+            special_tokens: Some(phi4_stop),
         },
     );
 
-    map.insert(
-        "bitnet-b1.58@1.0.0".to_owned(),
-        RecipeDescriptor {
-            architecture_id: "bitnet-b1.58",
-            recipe_version: "1.0.0",
-            supported_quants: &["TQ1_0", "TQ2_0", "Q8_0", "F16", "BF16"],
-            target_layouts: &["native", "ime_tile_8x16"],
-            default_chat_template: Some(bitnet_template.clone()),
-            special_tokens: Some(bitnet_stop.clone()),
-        },
-    );
+    // 7. BitNet base recipe (ADR-023, ADR-024, ADR-037) — supports I2_S, TQ1_0, TQ2_0
+    let bitnet_template = ChatTemplate::new(Some(
+        "<|begin_of_text|>User: <|eot_id|>Assistant:".to_owned(),
+    ));
+    let bitnet_stop = SpecialTokens {
+        bos_token_id: Some(128_000),
+        eos_token_id: Some(128_001),
+        eot_token_id: Some(128_009),
+        stop_tokens: vec![2, 32000, 128_001, 128_009],
+        stop_sequences: vec!["<|eot_id|>".to_owned()],
+        ..Default::default()
+    };
+    let bitnet_quants: &[&str] = &["I2_S", "TQ1_0", "TQ2_0", "Q8_0", "F16", "BF16"];
 
-    map.insert(
-        "bitnet-25@1.0.0".to_owned(),
-        RecipeDescriptor {
-            architecture_id: "bitnet-25",
-            recipe_version: "1.0.0",
-            supported_quants: &["TQ1_0", "TQ2_0", "Q8_0", "F16", "BF16"],
-            target_layouts: &["native", "ime_tile_8x16"],
-            default_chat_template: Some(bitnet_template),
-            special_tokens: Some(bitnet_stop),
-        },
-    );
+    for arch in ["bitnet", "bitnet-b1.58", "bitnet-25"] {
+        map.insert(
+            format!("{arch}@1.0.0"),
+            RecipeDescriptor {
+                architecture_id: arch,
+                recipe_version: "1.0.0",
+                supported_quants: bitnet_quants,
+                target_layouts: &["native", "ime_tile_8x16"],
+                default_chat_template: Some(bitnet_template.clone()),
+                special_tokens: Some(bitnet_stop.clone()),
+            },
+        );
+    }
 
     // 8. NVIDIA Nemotron-Labs Dory1.0 looped latent-recurrent nGPT recipe ("dory")
     let dory_template = ChatTemplate::new(Some(
-        "<s><|im_start|>user\n{{prompt}}<|im_end|>\n<|im_start|>assistant\n<think>\n".to_owned(),
+        "<s><|im_start|>user\n<|im_end|>\n<|im_start|>assistant\n<think>\n<!-- reasoning effort -->"
+            .to_owned(),
     ));
     let dory_stop = SpecialTokens {
         bos_token_id: Some(1),
@@ -252,7 +293,7 @@ static BUILTIN_RECIPES: LazyLock<RwLock<HashMap<String, RecipeDescriptor>>> = La
 
     // 9. Google Gemma 2, Gemma 3 & Gemma 4 family recipes ("gemma2", "gemma3", "gemma4")
     let gemma_template = ChatTemplate::new(Some(
-        "<start_of_turn>user\n{{prompt}}<end_of_turn>\n<start_of_turn>model\n".to_owned(),
+        "<start_of_turn>user\n<end_of_turn>\n<start_of_turn>model\n".to_owned(),
     ));
     let gemma_stop = SpecialTokens {
         bos_token_id: Some(2),
@@ -264,7 +305,7 @@ static BUILTIN_RECIPES: LazyLock<RwLock<HashMap<String, RecipeDescriptor>>> = La
         ..Default::default()
     };
 
-    for arch in ["gemma2", "gemma3", "gemma4"] {
+    for arch in ["gemma2", "gemma3"] {
         map.insert(
             format!("{arch}@1.0.0"),
             RecipeDescriptor {
@@ -279,6 +320,31 @@ static BUILTIN_RECIPES: LazyLock<RwLock<HashMap<String, RecipeDescriptor>>> = La
             },
         );
     }
+
+    let gemma4_template =
+        ChatTemplate::new(Some("<|turn>user\n<turn|>\n<|turn>model\n".to_owned()));
+    let gemma4_stop = SpecialTokens {
+        bos_token_id: Some(2),
+        eos_token_id: Some(1),
+        eot_token_id: Some(107),
+        add_bos_token: true,
+        stop_tokens: vec![1, 107],
+        stop_sequences: vec!["<turn|>".to_owned(), "<eos>".to_owned()],
+        ..Default::default()
+    };
+    map.insert(
+        "gemma4@1.0.0".to_owned(),
+        RecipeDescriptor {
+            architecture_id: "gemma4",
+            recipe_version: "1.0.0",
+            supported_quants: &[
+                "Q4_0", "Q4_K_M", "Q5_K", "Q6_K", "Q8_0", "F32", "F16", "BF16",
+            ],
+            target_layouts: &["native", "ime_tile_8x16"],
+            default_chat_template: Some(gemma4_template),
+            special_tokens: Some(gemma4_stop),
+        },
+    );
 
     // 10. Single-pass zero-KV bidirectional encoder classifiers ("modernbert", "bert")
     for arch in ["modernbert", "bert"] {
@@ -486,7 +552,7 @@ fn register_ssm_and_hybrid_recipes(map: &mut HashMap<String, RecipeDescriptor>) 
     let layouts: &[&str] = &["native", "ime_tile_8x16"];
 
     let chatml_template = ChatTemplate::new(Some(
-        "<|im_start|>user\n{{prompt}}<|im_end|>\n<|im_start|>assistant\n".to_owned(),
+        "<|im_start|>user\n<|im_end|>\n<|im_start|>assistant\n".to_owned(),
     ));
     let chatml_tokens = SpecialTokens {
         bos_token_id: Some(1),
@@ -505,7 +571,7 @@ fn register_ssm_and_hybrid_recipes(map: &mut HashMap<String, RecipeDescriptor>) 
     };
 
     let granite_hybrid_template = ChatTemplate::new(Some(
-        "<|start_of_role|>user<|end_of_role|>{{prompt}}<|end_of_text|>\n<|start_of_role|>assistant<|end_of_role|>".to_owned(),
+        "<|start_of_role|>user<|end_of_role|><|end_of_text|>\n<|start_of_role|>assistant<|end_of_role|>\n".to_owned(),
     ));
     let granite_hybrid_tokens = SpecialTokens {
         bos_token_id: Some(0),
@@ -1162,6 +1228,18 @@ mod tests {
         let suit_tq2 = CapabilityFilter::evaluate_candidate(&manifest_tq2);
         assert!(suit_tq2.executable);
 
+        let manifest_i2s = ModelManifest::new(
+            "gguf",
+            "bitnet-b1.58",
+            "1.0.0",
+            "I2_S",
+            4096,
+            "sha256:bitneti2s",
+            1_187_801_280,
+        );
+        let suit_i2s = CapabilityFilter::evaluate_candidate(&manifest_i2s);
+        assert!(suit_i2s.executable);
+
         // 3. Candidate evaluation - Rejected unsupported quantization
         let manifest_q4 = ModelManifest::new(
             "gguf",
@@ -1188,7 +1266,7 @@ mod tests {
         assert_eq!(desc.architecture_id, "bitnet-b1.58");
         assert_eq!(
             desc.supported_quants,
-            &["TQ1_0", "TQ2_0", "Q8_0", "F16", "BF16"]
+            &["I2_S", "TQ1_0", "TQ2_0", "Q8_0", "F16", "BF16"]
         );
         assert_eq!(desc.target_layouts, &["native", "ime_tile_8x16"]);
 
@@ -1198,12 +1276,14 @@ mod tests {
         assert_eq!(env.architecture_id, "bitnet-b1.58");
         assert!(env.is_stop_token(2));
         assert!(env.is_stop_token(32000));
+        assert!(env.is_stop_token(128_001));
+        assert!(env.is_stop_token(128_009));
     }
 
     #[test]
     fn test_bitnet_capability_ids() {
         let expected_archs = ["bitnet", "bitnet-b1.58", "bitnet-25"];
-        let expected_quants = ["TQ1_0", "TQ2_0", "Q8_0", "F16", "BF16"];
+        let expected_quants = ["I2_S", "TQ1_0", "TQ2_0", "Q8_0", "F16", "BF16"];
 
         for arch in expected_archs {
             assert!(
@@ -1240,9 +1320,14 @@ mod tests {
             let env = CapabilityFilter::align_prompt_environment(arch, "1.0.0")
                 .unwrap_or_else(|_| panic!("prompt alignment must succeed for {arch}"));
             assert_eq!(env.architecture_id, arch);
+            let expected_prompt = if arch == "gemma4" {
+                "<|turn>user\nExplain RVV<turn|>\n<|turn>model\n"
+            } else {
+                "<start_of_turn>user\nExplain RVV<end_of_turn>\n<start_of_turn>model\n"
+            };
             assert_eq!(
                 env.chat_template.format_prompt("Explain RVV"),
-                "<start_of_turn>user\nExplain RVV<end_of_turn>\n<start_of_turn>model\n"
+                expected_prompt
             );
             assert!(env.is_stop_token(1));
             assert!(env.is_stop_token(107));

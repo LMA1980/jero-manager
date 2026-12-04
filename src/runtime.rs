@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Sender, channel, sync_channel};
 use std::sync::{Arc, PoisonError, RwLock};
@@ -25,8 +25,9 @@ use crate::persistence::{
 };
 use crate::prefix::{PrefixCacheStats, PrefixMatchResult, PrefixRadixIndex};
 use crate::prompt::{
-    ChatTemplate, GgufTokenizer, IncrementalStopDetector, PreparedPrompt, PromptOrchestrator,
-    PromptPreparationRequest, SpecialTokens, Tokenizer, normalize_guardrail_input,
+    ChatMessage, ChatTemplate, ChatTemplateOptions, GgufTokenizer, HfTokenizer,
+    IncrementalStopDetector, PreparedPrompt, PromptOrchestrator, PromptPreparationRequest,
+    SpecialTokens, Tokenizer, normalize_guardrail_input,
 };
 use crate::protocol::{
     AudioTranscriptionRequest, AudioTranscriptionResponse, DecodedVisionImage,
@@ -1280,7 +1281,38 @@ impl ControlPlaneRuntime {
         *guard = Some(evaluator);
     }
 
-    fn tokenize_multimodal_text(&self, model_id: &str, text: &str) -> Vec<u32> {
+    fn resolve_or_load_hf_tokenizer(
+        &self,
+        model_id: &str,
+        weights_path: Option<&Path>,
+    ) -> Option<Arc<HfTokenizer>> {
+        if let Ok(tok) = self.prompt_orchestrator.get_hf_tokenizer(model_id) {
+            return Some(tok);
+        }
+        let path = weights_path?;
+        let dir = if path.is_dir() { path } else { path.parent()? };
+        if dir.join("tokenizer.json").is_file() {
+            return self
+                .prompt_orchestrator
+                .register_hf_tokenizer_from_dir(model_id, dir)
+                .ok();
+        }
+        None
+    }
+
+    fn tokenize_multimodal_text(
+        &self,
+        model_id: &str,
+        text: &str,
+        weights_path: Option<&Path>,
+        add_special_tokens: bool,
+    ) -> Vec<u32> {
+        if let Some(hf_tok) = self.resolve_or_load_hf_tokenizer(model_id, weights_path)
+            && let Ok(enc) = hf_tok.encode_single(text, add_special_tokens)
+            && !enc.ids.is_empty()
+        {
+            return enc.ids;
+        }
         if let Ok(tok) = self.prompt_orchestrator.get_tokenizer(model_id)
             && let Ok(ids) = tok.encode(text)
             && !ids.is_empty()
@@ -1334,13 +1366,14 @@ impl ControlPlaneRuntime {
             .model_placement_by_id(&req.model)
             .ok_or_else(|| ManagerError::ModelNotFound(req.model.clone()))?;
 
+        let weights_path = placement.weights_path.as_deref();
         let tokenized_items: Vec<Vec<u32>> = match &req.input {
             OpenAiEmbeddingInput::Single(text) => {
-                vec![self.tokenize_multimodal_text(&req.model, text)]
+                vec![self.tokenize_multimodal_text(&req.model, text, weights_path, true)]
             }
             OpenAiEmbeddingInput::Batch(texts) => texts
                 .iter()
-                .map(|t| self.tokenize_multimodal_text(&req.model, t))
+                .map(|t| self.tokenize_multimodal_text(&req.model, t, weights_path, true))
                 .collect(),
             OpenAiEmbeddingInput::TokenIds(ids) => vec![ids.clone()],
             OpenAiEmbeddingInput::TokenIdsBatch(batches) => batches.clone(),
@@ -1370,7 +1403,7 @@ impl ControlPlaneRuntime {
         crate::protocol::embeddings::compute_embeddings_vectors(
             req,
             &tokenized_items,
-            placement.weights_path.as_deref(),
+            weights_path,
             n_ctx,
             custom_vectors,
         )
@@ -1391,11 +1424,24 @@ impl ControlPlaneRuntime {
             .model_placement_by_id(&req.model)
             .ok_or_else(|| ManagerError::ModelNotFound(req.model.clone()))?;
 
-        let query_tokens = self.tokenize_multimodal_text(&req.model, &req.query);
+        let weights_path = placement.weights_path.as_deref();
+        let hf_tok_opt = self.resolve_or_load_hf_tokenizer(&req.model, weights_path);
+        let hf_pairs: Option<Vec<(Vec<u32>, Vec<u32>)>> = if let Some(ref hf_tok) = hf_tok_opt {
+            let mut pairs = Vec::with_capacity(req.documents.len());
+            for doc in &req.documents {
+                pairs.push(hf_tok.encode_pair_ids(&req.query, doc.as_str())?);
+            }
+            Some(pairs)
+        } else {
+            None
+        };
+
+        let query_tokens =
+            self.tokenize_multimodal_text(&req.model, &req.query, weights_path, false);
         let doc_tokens: Vec<Vec<u32>> = req
             .documents
             .iter()
-            .map(|doc| self.tokenize_multimodal_text(&req.model, doc.as_str()))
+            .map(|doc| self.tokenize_multimodal_text(&req.model, doc.as_str(), weights_path, false))
             .collect();
 
         let custom_eval = self
@@ -1413,7 +1459,8 @@ impl ControlPlaneRuntime {
             req,
             &query_tokens,
             &doc_tokens,
-            placement.weights_path.as_deref(),
+            hf_pairs.as_deref(),
+            weights_path,
             placement.n_ctx.max(512),
             custom_scores,
         )
@@ -1446,12 +1493,14 @@ impl ControlPlaneRuntime {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
+        let weights_path = placement.weights_path.as_deref();
+        let _ = self.resolve_or_load_hf_tokenizer(&req.model, weights_path);
         let tokenizer = self.prompt_orchestrator.get_tokenizer(&req.model).ok();
 
         crate::protocol::audio::compute_whisper_transcription(
             req,
             pcm_16khz,
-            placement.weights_path.as_deref(),
+            weights_path,
             custom_eval.as_ref(),
             tokenizer.as_deref(),
         )
@@ -2047,6 +2096,44 @@ impl ControlPlaneRuntime {
         })?
     }
 
+    /// Dispatches multi-turn chat message formatting to execute on a dedicated active control thread.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ManagerError`] if formatting or worker thread dispatch fails.
+    pub fn dispatch_format_messages(
+        &self,
+        model_id: impl Into<String>,
+        messages: Vec<ChatMessage>,
+        options: ChatTemplateOptions,
+    ) -> Result<String, ManagerError> {
+        let m_id = model_id.into();
+        let orchestrator = Arc::clone(&self.prompt_orchestrator);
+        self.dispatch_control_task(move |_| {
+            orchestrator.format_messages(&m_id, &messages, options)
+        })?
+    }
+
+    /// Dispatches multi-turn chat message formatting, single-BOS deduplicated tokenization
+    /// (`encode_formatted`), and `n_ctx` bounds admission to a dedicated active control thread.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ManagerError`] if preparation or worker thread dispatch fails.
+    pub fn dispatch_prepare_messages(
+        &self,
+        model_id: impl Into<String>,
+        messages: Vec<ChatMessage>,
+        options: ChatTemplateOptions,
+        n_ctx: usize,
+    ) -> Result<PreparedPrompt, ManagerError> {
+        let m_id = model_id.into();
+        let orchestrator = Arc::clone(&self.prompt_orchestrator);
+        self.dispatch_control_task(move |_| {
+            orchestrator.prepare_messages(&m_id, &messages, options, n_ctx)
+        })?
+    }
+
     /// Dispatches prefix radix matching to execute on a dedicated active control thread (ADR-007).
     ///
     /// # Errors
@@ -2157,6 +2244,26 @@ impl ControlPlaneRuntime {
             .register_gguf_tokenizer(model_id, tokenizer);
     }
 
+    /// Registers a `HuggingFace` [`HfTokenizer`] (`tokenizer.json`) instance for `model_id`.
+    pub fn register_hf_tokenizer(&self, model_id: impl Into<String>, tokenizer: Arc<HfTokenizer>) {
+        self.prompt_orchestrator
+            .register_hf_tokenizer(model_id, tokenizer);
+    }
+
+    /// Loads `tokenizer.json` (and optional `tokenizer_config.json`) from `dir` and registers it for `model_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ManagerError`] if reading or parsing the tokenizer files fails.
+    pub fn register_hf_tokenizer_from_dir(
+        &self,
+        model_id: impl Into<String>,
+        dir: &Path,
+    ) -> Result<Arc<HfTokenizer>, ManagerError> {
+        self.prompt_orchestrator
+            .register_hf_tokenizer_from_dir(model_id, dir)
+    }
+
     /// Registers a [`ChatTemplate`] for `model_id`.
     pub fn register_template(&self, model_id: impl Into<String>, template: ChatTemplate) {
         self.prompt_orchestrator
@@ -2173,6 +2280,21 @@ impl ControlPlaneRuntime {
             .format_prompt(model_id, user_prompt)
     }
 
+    /// Formats multi-turn [`ChatMessage`] turns with [`ChatTemplateOptions`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ManagerError::ModelNotFound`] if no template or tokenizer exists for `model_id`.
+    pub fn format_messages(
+        &self,
+        model_id: &str,
+        messages: &[ChatMessage],
+        options: ChatTemplateOptions,
+    ) -> Result<String, ManagerError> {
+        self.prompt_orchestrator
+            .format_messages(model_id, messages, options)
+    }
+
     /// Prepares, formats, tokenizes, and validates a prompt for context window admission bounds (ADR-027).
     ///
     /// # Errors
@@ -2184,6 +2306,23 @@ impl ControlPlaneRuntime {
         req: &PromptPreparationRequest<'_>,
     ) -> Result<PreparedPrompt, ManagerError> {
         self.prompt_orchestrator.prepare_prompt(model_id, req)
+    }
+
+    /// Formats multi-turn [`ChatMessage`] turns with [`ChatTemplateOptions`], tokenizes using
+    /// `encode_formatted` (single-BOS dedup), and enforces `n_ctx` bounds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ManagerError`] if model not found or `n_ctx` is exceeded.
+    pub fn prepare_messages(
+        &self,
+        model_id: &str,
+        messages: &[ChatMessage],
+        options: ChatTemplateOptions,
+        n_ctx: usize,
+    ) -> Result<PreparedPrompt, ManagerError> {
+        self.prompt_orchestrator
+            .prepare_messages(model_id, messages, options, n_ctx)
     }
 
     /// Prepares, tokenizes, and validates a prompt for context window admission bounds (ADR-027).
@@ -2218,6 +2357,15 @@ impl ControlPlaneRuntime {
     /// Returns [`ManagerError::ModelNotFound`] if no GGUF tokenizer exists for `model_id`.
     pub fn get_gguf_tokenizer(&self, model_id: &str) -> Result<Arc<GgufTokenizer>, ManagerError> {
         self.prompt_orchestrator.get_gguf_tokenizer(model_id)
+    }
+
+    /// Retrieves the registered [`HfTokenizer`] (`tokenizer.json`) for `model_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ManagerError::ModelNotFound`] if no `HuggingFace` tokenizer exists for `model_id`.
+    pub fn get_hf_tokenizer(&self, model_id: &str) -> Result<Arc<HfTokenizer>, ManagerError> {
+        self.prompt_orchestrator.get_hf_tokenizer(model_id)
     }
 
     /// Retrieves the active [`ChatTemplate`] for `model_id`.

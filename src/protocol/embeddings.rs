@@ -631,11 +631,76 @@ fn compute_deterministic_rerank_scores(
     Ok(calibrated)
 }
 
+fn score_rerank_with_recipe(
+    mut recipe: CrossEncoderRerankRecipe,
+    query_tokens: &[u32],
+    doc_tokens: &[Vec<u32>],
+    hf_pairs: Option<&[(Vec<u32>, Vec<u32>)]>,
+    n_ctx: usize,
+    weights: &dyn ModelWeights,
+) -> Result<Vec<f32>, ManagerError> {
+    if let Some(pairs) = hf_pairs {
+        for (idx, (ids, _)) in pairs.iter().enumerate() {
+            if ids.len() > n_ctx {
+                return Err(ManagerError::UnprocessableEntity(format!(
+                    "rerank pair at index {idx} has {} tokens exceeding model n_ctx ({n_ctx})",
+                    ids.len()
+                )));
+            }
+        }
+        let has_segment_boundary = pairs.iter().any(|(_, types)| types.contains(&1));
+        if has_segment_boundary {
+            // `HfTokenizer::encode_pair_ids` already inserted `[CLS]`/`[SEP]` and computed
+            // `token_type_ids`; split on the first segment-1 boundary and disable `pack_pair_tokens`
+            // boundary insertion so exact HF token & segment sequences reach the cross-encoder.
+            recipe.cls_token_id = None;
+            recipe.sep_token_id = None;
+            let mut split_pairs: Vec<(&[u32], &[u32])> = Vec::with_capacity(pairs.len());
+            for (ids, types) in pairs {
+                let split_idx = types.iter().position(|&t| t != 0).unwrap_or(ids.len() / 2);
+                split_pairs.push((&ids[..split_idx], &ids[split_idx..]));
+            }
+            if let Some(&(first_q, _)) = split_pairs.first()
+                && split_pairs
+                    .iter()
+                    .all(|&(q, _)| q == first_q && !q.is_empty())
+                && split_pairs.iter().all(|&(_, d)| !d.is_empty())
+            {
+                let doc_refs: Vec<&[u32]> = split_pairs.iter().map(|&(_, d)| d).collect();
+                return recipe
+                    .rerank_documents(first_q, &doc_refs, n_ctx, weights)
+                    .map_err(map_k3_error);
+            }
+            let mut scores = Vec::with_capacity(split_pairs.len());
+            for (seg_a, seg_b) in split_pairs {
+                if !seg_a.is_empty() && !seg_b.is_empty() {
+                    scores.push(
+                        recipe
+                            .rerank_pair(seg_a, seg_b, n_ctx, weights)
+                            .map_err(map_k3_error)?,
+                    );
+                } else {
+                    return Err(ManagerError::Protocol(
+                        "rerank pair produced empty segment after token_type_ids split".to_owned(),
+                    ));
+                }
+            }
+            return Ok(scores);
+        }
+    }
+
+    let doc_refs: Vec<&[u32]> = doc_tokens.iter().map(Vec::as_slice).collect();
+    recipe
+        .rerank_documents(query_tokens, &doc_refs, n_ctx, weights)
+        .map_err(map_k3_error)
+}
+
 /// Executes cross-encoder/semantic document scoring and descending sort for `POST /v1/rerank`.
 pub(crate) fn compute_rerank_response(
     req: &RerankRequest,
     query_tokens: &[u32],
     doc_tokens: &[Vec<u32>],
+    hf_pairs: Option<&[(Vec<u32>, Vec<u32>)]>,
     weights_path: Option<&Path>,
     n_ctx: usize,
     custom_scores: Option<Vec<f32>>,
@@ -647,29 +712,36 @@ pub(crate) fn compute_rerank_response(
     {
         let bytes = read_bounded_weight_bytes(path)?;
         let effective_n_ctx = n_ctx.max(512);
-        let doc_refs: Vec<&[u32]> = doc_tokens.iter().map(Vec::as_slice).collect();
         if is_safetensors_path_or_header(path, &bytes) {
             let st = SafeTensorsFile::from_bytes(&bytes).map_err(map_k3_error)?;
-            let recipe =
-                CrossEncoderRerankRecipe::from_metadata(st.architecture(), Some(st.metadata()))
-                    .unwrap_or_else(|| {
-                        CrossEncoderRerankRecipe::from_metadata("reranker", Some(st.metadata()))
-                            .expect("builtin reranker fallback")
-                    });
-            recipe
-                .rerank_documents(query_tokens, &doc_refs, effective_n_ctx, &st)
-                .map_err(map_k3_error)?
+            let recipe = CrossEncoderRerankRecipe::from_safetensors(st.architecture(), &st)
+                .unwrap_or_else(|| {
+                    CrossEncoderRerankRecipe::from_safetensors("reranker", &st)
+                        .expect("builtin reranker fallback")
+                });
+            score_rerank_with_recipe(
+                recipe,
+                query_tokens,
+                doc_tokens,
+                hf_pairs,
+                effective_n_ctx,
+                &st,
+            )?
         } else {
             let gguf = GgufFile::parse(&bytes).map_err(map_k3_error)?;
-            let recipe =
-                CrossEncoderRerankRecipe::from_metadata(gguf.architecture(), Some(gguf.metadata()))
-                    .unwrap_or_else(|| {
-                        CrossEncoderRerankRecipe::from_metadata("reranker", Some(gguf.metadata()))
-                            .expect("builtin reranker fallback")
-                    });
-            recipe
-                .rerank_documents(query_tokens, &doc_refs, effective_n_ctx, &gguf)
-                .map_err(map_k3_error)?
+            let recipe = CrossEncoderRerankRecipe::from_gguf(gguf.architecture(), &gguf)
+                .unwrap_or_else(|| {
+                    CrossEncoderRerankRecipe::from_gguf("reranker", &gguf)
+                        .expect("builtin reranker fallback")
+                });
+            score_rerank_with_recipe(
+                recipe,
+                query_tokens,
+                doc_tokens,
+                hf_pairs,
+                effective_n_ctx,
+                &gguf,
+            )?
         }
     } else {
         compute_deterministic_rerank_scores(&req.query, &req.documents)?
@@ -705,9 +777,13 @@ pub(crate) fn compute_rerank_response(
         ranked.truncate((top_n as usize).min(ranked.len()));
     }
 
-    let doc_tok_count: usize = doc_tokens.iter().map(Vec::len).sum();
-    let total_tokens =
-        u32::try_from(query_tokens.len().saturating_add(doc_tok_count)).unwrap_or(u32::MAX);
+    let total_tokens_usize: usize = if let Some(pairs) = hf_pairs {
+        pairs.iter().map(|(ids, _)| ids.len()).sum()
+    } else {
+        let doc_tok_count: usize = doc_tokens.iter().map(Vec::len).sum();
+        query_tokens.len().saturating_add(doc_tok_count)
+    };
+    let total_tokens = u32::try_from(total_tokens_usize).unwrap_or(u32::MAX);
 
     Ok(RerankResponse {
         object: "list".to_owned(),

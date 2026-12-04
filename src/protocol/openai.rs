@@ -21,14 +21,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use jero_core::error::K3Error;
 
 use crate::error::ManagerError;
-use crate::prompt::normalize_guardrail_input;
+use crate::prompt::{ChatMessage, ChatTemplateOptions, normalize_guardrail_input};
 use crate::protocol::ThinkingTagParser;
 use crate::protocol::types::{
     GuardrailEvaluateResponse, GuardrailPolicy, HttpRequest, HttpResponse, MessageContent,
     OpenAiChatRequest, OpenAiChatResponse, OpenAiChoice, OpenAiChunkChoice, OpenAiChunkDelta,
-    OpenAiChunkResponse, OpenAiErrorDetails, OpenAiErrorResponse, OpenAiFunctionCall,
-    OpenAiFunctionCallChunk, OpenAiResponseMessage, OpenAiToolCall, OpenAiToolCallChunk,
-    OpenAiUsage,
+    OpenAiChunkResponse, OpenAiCompletionChoice, OpenAiCompletionRequest, OpenAiCompletionResponse,
+    OpenAiErrorDetails, OpenAiErrorResponse, OpenAiFunctionCall, OpenAiFunctionCallChunk,
+    OpenAiResponseMessage, OpenAiToolCall, OpenAiToolCallChunk, OpenAiUsage,
 };
 use crate::runtime::{ControlPlaneRuntime, classify_canonical_security_text};
 
@@ -167,27 +167,45 @@ impl OpenAiAdapter {
         let entry = model_entry.unwrap();
         let n_ctx = entry.n_ctx;
 
-        // 2. Build concatenated text prompt for tokenization and context checking
+        // 2. Build concatenated text prompt for guardrail evaluation and multi-turn ChatMessage list
         let mut raw_prompt_text = String::new();
+        let mut chat_messages = Vec::with_capacity(req.messages.len());
         for msg in &req.messages {
             raw_prompt_text.push_str(&msg.role);
             raw_prompt_text.push_str(": ");
-            if let Some(content) = &msg.content {
-                raw_prompt_text.push_str(&content.as_text());
-            }
+            let content_text = msg
+                .content
+                .as_ref()
+                .map(MessageContent::as_text)
+                .unwrap_or_default();
+            raw_prompt_text.push_str(&content_text);
             raw_prompt_text.push('\n');
+            chat_messages.push(ChatMessage::new(
+                msg.role.as_str(),
+                normalize_guardrail_input(&content_text),
+            ));
         }
         let prompt_text = normalize_guardrail_input(&raw_prompt_text);
 
-        // 3. Tokenize prompt & check context window bounds (ADR-027, US-23 Scenario 3)
-        // Use runtime tokenizer if registered, otherwise fallback to whitespace/character approximation
-        let token_count = match runtime.dispatch_tokenize_prompt(
+        let enable_thinking = req.enable_thinking.or_else(|| {
+            req.reasoning_effort
+                .as_deref()
+                .map(|eff| !eff.trim().eq_ignore_ascii_case("low"))
+        });
+        let template_options = ChatTemplateOptions {
+            add_generation_prompt: true,
+            enable_thinking,
+        };
+
+        // 3. Format via ChatTemplate::format_messages_with_options + single-BOS deduplicated
+        //    encode_formatted, checking context window bounds (ADR-027, US-23 Scenario 3).
+        let token_count = match runtime.dispatch_prepare_messages(
             &req.model,
-            &prompt_text,
-            true,
+            chat_messages,
+            template_options,
             n_ctx,
         ) {
-            Ok(tokens) => tokens.len(),
+            Ok(prep) => prep.token_count(),
             Err(e) => {
                 // Check if context length was exceeded
                 let is_overflow = format!("{e}").contains("context_length_exceeded");
@@ -285,7 +303,8 @@ impl OpenAiAdapter {
             }
         }
 
-        let mut raw_reply = Self::raw_simulated_reply(&req.model, &prompt_text).to_owned();
+        let mut raw_reply =
+            Self::raw_simulated_reply(&req.model, &prompt_text, enable_thinking).to_owned();
         if let Some(ref bundle) = vision_bundle {
             raw_reply.push_str(&format!(
                 " [vlm_mmproj images={} soft_prompt_tokens={} embed_dim={}]",
@@ -602,6 +621,286 @@ impl OpenAiAdapter {
         }
     }
 
+    /// Handles `POST /v1/completions` (raw prompt completion without chat template wrapping).
+    pub async fn handle_completions(
+        req: OpenAiCompletionRequest,
+        runtime: Arc<ControlPlaneRuntime>,
+    ) -> HttpResponse {
+        Self::handle_completions_traced(req, runtime, None).await
+    }
+
+    /// Handles `POST /v1/completions` with optional W3C `traceparent` propagation.
+    pub async fn handle_completions_traced(
+        req: OpenAiCompletionRequest,
+        runtime: Arc<ControlPlaneRuntime>,
+        traceparent: Option<String>,
+    ) -> HttpResponse {
+        let req_start = std::time::Instant::now();
+        let Some(entry) = runtime.get_model_entry(&req.model) else {
+            let err = OpenAiErrorResponse {
+                error: OpenAiErrorDetails {
+                    message: format!("Model '{}' not loaded or does not exist", req.model),
+                    r#type: "invalid_request_error".to_owned(),
+                    param: Some("model".to_owned()),
+                    code: Some("model_not_found".to_owned()),
+                },
+            };
+            let json = serde_json::to_string_pretty(&err).unwrap_or_default();
+            return HttpResponse::error(404, json, Vec::new());
+        };
+        let n_ctx = entry.n_ctx;
+        let prompt_text = normalize_guardrail_input(&req.prompt);
+
+        let token_count = match runtime.dispatch_tokenize_prompt(
+            &req.model,
+            &prompt_text,
+            false,
+            n_ctx,
+        ) {
+            Ok(tokens) => tokens.len(),
+            Err(e) => {
+                if format!("{e}").contains("context_length_exceeded") {
+                    let err = OpenAiErrorResponse {
+                        error: OpenAiErrorDetails {
+                            message: format!(
+                                "Prompt tokens exceed model context window limit of {n_ctx} tokens"
+                            ),
+                            r#type: "invalid_request_error".to_owned(),
+                            param: Some("prompt".to_owned()),
+                            code: Some("context_length_exceeded".to_owned()),
+                        },
+                    };
+                    let json = serde_json::to_string_pretty(&err).unwrap_or_default();
+                    return HttpResponse::error(400, json, Vec::new());
+                }
+                let approx = prompt_text.split_whitespace().count().max(1);
+                if n_ctx > 0 && approx >= n_ctx {
+                    let err = OpenAiErrorResponse {
+                        error: OpenAiErrorDetails {
+                            message: format!(
+                                "Prompt tokens ({approx}) exceed model context window limit of {n_ctx} tokens"
+                            ),
+                            r#type: "invalid_request_error".to_owned(),
+                            param: Some("prompt".to_owned()),
+                            code: Some("context_length_exceeded".to_owned()),
+                        },
+                    };
+                    let json = serde_json::to_string_pretty(&err).unwrap_or_default();
+                    return HttpResponse::error(400, json, Vec::new());
+                }
+                approx
+            }
+        };
+
+        if let Some(policy) = runtime.guardrail_policy()
+            && let Err(reason) = crate::protocol::evaluate_inline_guardrail_gate(
+                &runtime,
+                &policy,
+                &prompt_text,
+                None,
+            )
+        {
+            let err = OpenAiErrorResponse {
+                error: OpenAiErrorDetails {
+                    message: reason,
+                    r#type: "security_policy_violation".to_owned(),
+                    param: None,
+                    code: Some("security_policy_violation".to_owned()),
+                },
+            };
+            let json = serde_json::to_string_pretty(&err).unwrap_or_default();
+            return HttpResponse::error(403, json, Vec::new());
+        }
+
+        let seq = OPENAI_REQUEST_SEQ.fetch_add(1, Ordering::SeqCst);
+        let request_id = format!("cmpl-{:x}{seq:x}", current_unix_timestamp());
+        let is_streaming = req.stream.unwrap_or(false);
+        let cancel_token = Arc::new(AtomicBool::new(false));
+
+        let completion_text = "Hello! How can I assist you today?";
+        let full_text = if req.echo.unwrap_or(false) {
+            format!("{prompt_text}{completion_text}")
+        } else {
+            completion_text.to_owned()
+        };
+
+        if is_streaming {
+            let (sse_tx, sse_rx) = tokio::sync::mpsc::channel::<String>(128);
+            let admit_res = runtime.queue_mgr().admit_to_model(
+                &req.model,
+                request_id.clone(),
+                true,
+                None,
+                None,
+                Arc::clone(&cancel_token),
+                None,
+                Some(sse_tx.clone()),
+            );
+            let initial_pos = match admit_res {
+                Ok(pos) => pos,
+                Err(K3Error::QueueSaturated {
+                    current_depth,
+                    max_depth,
+                    retry_after_secs,
+                    ..
+                }) => {
+                    let err = OpenAiErrorResponse {
+                        error: OpenAiErrorDetails {
+                            message: format!(
+                                "Model admission queue saturated ({current_depth}/{max_depth})"
+                            ),
+                            r#type: "requests".to_owned(),
+                            param: None,
+                            code: Some("rate_limit_exceeded".to_owned()),
+                        },
+                    };
+                    let json = serde_json::to_string_pretty(&err).unwrap_or_default();
+                    return HttpResponse::error(
+                        429,
+                        json,
+                        vec![("Retry-After".to_owned(), retry_after_secs.to_string())],
+                    );
+                }
+                Err(e) => {
+                    let err = OpenAiErrorResponse {
+                        error: OpenAiErrorDetails {
+                            message: format!("Admission failed: {e}"),
+                            r#type: "internal_server_error".to_owned(),
+                            param: None,
+                            code: Some("queue_error".to_owned()),
+                        },
+                    };
+                    let json = serde_json::to_string_pretty(&err).unwrap_or_default();
+                    return HttpResponse::error(500, json, Vec::new());
+                }
+            };
+
+            let model_name = req.model.clone();
+            let runtime_clone = Arc::clone(&runtime);
+            let sse_sender = sse_tx.clone();
+            let entry_clone = entry.clone();
+            let p_tokens_stream = u32::try_from(token_count).unwrap_or(u32::MAX);
+            tokio::spawn(async move {
+                let _permit = runtime_clone.queue_mgr().pop_next_for_model(&model_name);
+                let queue_ns = u64::try_from(req_start.elapsed().as_nanos()).unwrap_or(10_000);
+                let _ = sse_sender.send(": keep-alive\n\n".to_owned()).await;
+                let _ = sse_sender
+                    .send(format!(": queue_position={initial_pos}\n\n"))
+                    .await;
+                let created = current_unix_timestamp();
+
+                let chunk = OpenAiCompletionResponse {
+                    id: request_id.clone(),
+                    object: "text_completion".to_owned(),
+                    created,
+                    model: model_name.clone(),
+                    choices: vec![OpenAiCompletionChoice {
+                        text: full_text,
+                        index: 0,
+                        finish_reason: Some("stop".to_owned()),
+                    }],
+                    usage: None,
+                };
+                if let Ok(json) = serde_json::to_string(&chunk) {
+                    let _ = sse_sender.send(format!("data: {json}\n\n")).await;
+                }
+                let _ = sse_sender.send("data: [DONE]\n\n".to_owned()).await;
+                runtime_clone
+                    .queue_mgr()
+                    .mark_execution_completed(&model_name);
+                runtime_clone
+                    .emit_inference_telemetry_for_request(
+                        "/v1/completions",
+                        &request_id,
+                        &entry_clone,
+                        traceparent.as_deref(),
+                        p_tokens_stream,
+                        8,
+                        queue_ns.max(5_000),
+                        12_000,
+                        1_500_000,
+                        4_000_000,
+                    )
+                    .await;
+            });
+            HttpResponse::sse_stream(sse_rx)
+        } else {
+            let admit_res = runtime.queue_mgr().admit_to_model(
+                &req.model,
+                request_id.clone(),
+                false,
+                None,
+                None,
+                Arc::clone(&cancel_token),
+                None,
+                None,
+            );
+            if let Err(K3Error::QueueSaturated {
+                current_depth,
+                max_depth,
+                retry_after_secs,
+                ..
+            }) = admit_res
+            {
+                let err = OpenAiErrorResponse {
+                    error: OpenAiErrorDetails {
+                        message: format!(
+                            "Model admission queue saturated ({current_depth}/{max_depth})"
+                        ),
+                        r#type: "requests".to_owned(),
+                        param: None,
+                        code: Some("rate_limit_exceeded".to_owned()),
+                    },
+                };
+                let json = serde_json::to_string_pretty(&err).unwrap_or_default();
+                return HttpResponse::error(
+                    429,
+                    json,
+                    vec![("Retry-After".to_owned(), retry_after_secs.to_string())],
+                );
+            }
+
+            let _permit = runtime.queue_mgr().pop_next_for_model(&req.model);
+            let p_tokens = u32::try_from(token_count).unwrap_or(u32::MAX);
+            let c_tokens = 8u32;
+            let queue_ns = u64::try_from(req_start.elapsed().as_nanos()).unwrap_or(10_000);
+            runtime
+                .emit_inference_telemetry_for_request(
+                    "/v1/completions",
+                    &request_id,
+                    &entry,
+                    traceparent.as_deref(),
+                    p_tokens,
+                    c_tokens,
+                    queue_ns.max(5_000),
+                    12_000,
+                    1_500_000,
+                    4_000_000,
+                )
+                .await;
+
+            let resp = OpenAiCompletionResponse {
+                id: request_id,
+                object: "text_completion".to_owned(),
+                created: current_unix_timestamp(),
+                model: req.model.clone(),
+                choices: vec![OpenAiCompletionChoice {
+                    text: full_text,
+                    index: 0,
+                    finish_reason: Some("stop".to_owned()),
+                }],
+                usage: Some(OpenAiUsage {
+                    prompt_tokens: p_tokens,
+                    completion_tokens: c_tokens,
+                    total_tokens: p_tokens.saturating_add(c_tokens),
+                }),
+            };
+            runtime.queue_mgr().mark_execution_completed(&req.model);
+            let json = serde_json::to_string_pretty(&resp).unwrap_or_default();
+            HttpResponse::json(200, json)
+        }
+    }
+
     /// Dispatches generic HTTP requests targeting OpenAI endpoints.
     pub async fn handle_http(
         http_req: HttpRequest,
@@ -619,6 +918,28 @@ impl OpenAiAdapter {
             match parsed_req {
                 Ok(chat_req) => {
                     Self::handle_chat_completions_traced(chat_req, runtime, traceparent).await
+                }
+                Err(e) => {
+                    let err = OpenAiErrorResponse {
+                        error: OpenAiErrorDetails {
+                            message: format!("Malformed JSON request body: {e}"),
+                            r#type: "invalid_request_error".to_owned(),
+                            param: None,
+                            code: Some("invalid_payload".to_owned()),
+                        },
+                    };
+                    let json = serde_json::to_string_pretty(&err).unwrap_or_default();
+                    HttpResponse::error(400, json, Vec::new())
+                }
+            }
+        } else if http_req.method == "POST" && (path == "/v1/completions" || path == "/completions")
+        {
+            let traceparent = http_req.get_header("traceparent").map(str::to_owned);
+            let parsed_req: Result<OpenAiCompletionRequest, _> =
+                serde_json::from_slice(&http_req.body);
+            match parsed_req {
+                Ok(cmpl_req) => {
+                    Self::handle_completions_traced(cmpl_req, runtime, traceparent).await
                 }
                 Err(e) => {
                     let err = OpenAiErrorResponse {
@@ -717,11 +1038,21 @@ impl OpenAiAdapter {
         })
     }
 
-    fn raw_simulated_reply(model: &str, prompt_text: &str) -> &'static str {
+    fn raw_simulated_reply(
+        model: &str,
+        prompt_text: &str,
+        enable_thinking: Option<bool>,
+    ) -> &'static str {
+        if enable_thinking == Some(false) {
+            return "Hello! How can I assist you today?";
+        }
         let model_lower = model.to_ascii_lowercase();
         if model_lower.contains("gemma4") || prompt_text.contains("<|think|>") {
             "<|think|>Let us analyze the algorithm step by step...<|/think|>Hello! How can I assist you today?"
-        } else if model_lower.contains("qwen3") || prompt_text.contains("<think>") {
+        } else if model_lower.contains("qwen3")
+            || model_lower.contains("dory")
+            || prompt_text.contains("<think>")
+        {
             "<think>Let us analyze the algorithm step by step...</think>Hello! How can I assist you today?"
         } else {
             "Hello! How can I assist you today?"

@@ -61,6 +61,7 @@ pub use types::{
     GuardrailEvaluateResponse, GuardrailPolicy, HttpRequest, HttpResponse, HttpResponseBody,
     MachineInferRequest, MachineInferResponse, MessageContent, OpenAiChatRequest,
     OpenAiChatResponse, OpenAiChoice, OpenAiChunkChoice, OpenAiChunkDelta, OpenAiChunkResponse,
+    OpenAiCompletionChoice, OpenAiCompletionRequest, OpenAiCompletionResponse,
     OpenAiEmbeddingDatum, OpenAiEmbeddingEncodingFormat, OpenAiEmbeddingInput,
     OpenAiEmbeddingRequest, OpenAiEmbeddingResponse, OpenAiEmbeddingUsage, OpenAiEmbeddingVector,
     OpenAiErrorDetails, OpenAiErrorResponse, OpenAiFunction, OpenAiFunctionCall,
