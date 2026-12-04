@@ -264,6 +264,8 @@ async fn test_challenge_flexible_message_content_structures() {
         temperature: None,
         top_p: None,
         stop: None,
+        enable_thinking: None,
+        reasoning_effort: None,
     };
 
     let resp = OpenAiAdapter::handle_chat_completions(req, runtime).await;
@@ -292,6 +294,8 @@ async fn test_challenge_context_length_boundary_and_strict_rejection() {
         temperature: None,
         top_p: None,
         stop: None,
+        enable_thinking: None,
+        reasoning_effort: None,
     };
     let resp_ok = OpenAiAdapter::handle_chat_completions(req_ok, Arc::clone(&runtime)).await;
     assert_eq!(resp_ok.status, 200);
@@ -311,6 +315,8 @@ async fn test_challenge_context_length_boundary_and_strict_rejection() {
         temperature: None,
         top_p: None,
         stop: None,
+        enable_thinking: None,
+        reasoning_effort: None,
     };
     let resp_overflow =
         OpenAiAdapter::handle_chat_completions(req_overflow, Arc::clone(&runtime)).await;
@@ -344,6 +350,8 @@ async fn test_challenge_context_length_streaming_rejected_before_sse() {
         temperature: None,
         top_p: None,
         stop: None,
+        enable_thinking: None,
+        reasoning_effort: None,
     };
 
     let resp = OpenAiAdapter::handle_chat_completions(req, runtime).await;
@@ -406,6 +414,8 @@ async fn test_challenge_queue_saturation_retry_after_header_format() {
         temperature: None,
         top_p: None,
         stop: None,
+        enable_thinking: None,
+        reasoning_effort: None,
     };
     let resp_non_stream =
         OpenAiAdapter::handle_chat_completions(req_non_stream, Arc::clone(&runtime)).await;
@@ -435,6 +445,8 @@ async fn test_challenge_queue_saturation_retry_after_header_format() {
         temperature: None,
         top_p: None,
         stop: None,
+        enable_thinking: None,
+        reasoning_effort: None,
     };
     let resp_stream =
         OpenAiAdapter::handle_chat_completions(req_stream, Arc::clone(&runtime)).await;
@@ -460,6 +472,8 @@ async fn test_challenge_queue_saturation_retry_after_header_format() {
         temperature: None,
         top_p: None,
         stop: None,
+        enable_thinking: None,
+        reasoning_effort: None,
     };
     let resp_recovered = OpenAiAdapter::handle_chat_completions(req_recovered, runtime).await;
     assert_eq!(resp_recovered.status, 200);
@@ -749,6 +763,8 @@ async fn test_challenge_multi_tool_declarations_and_keyword_dispatch() {
         temperature: None,
         top_p: None,
         stop: None,
+        enable_thinking: None,
+        reasoning_effort: None,
     };
 
     let resp = OpenAiAdapter::handle_chat_completions(req, runtime).await;
@@ -831,6 +847,8 @@ async fn test_challenge_nested_arguments_pass_through_intact() {
         temperature: None,
         top_p: None,
         stop: None,
+        enable_thinking: None,
+        reasoning_effort: None,
     };
 
     let resp_non_stream =
@@ -869,6 +887,8 @@ async fn test_challenge_nested_arguments_pass_through_intact() {
         temperature: None,
         top_p: None,
         stop: None,
+        enable_thinking: None,
+        reasoning_effort: None,
     };
 
     let resp_stream = OpenAiAdapter::handle_chat_completions(req_stream, runtime).await;
@@ -1053,6 +1073,8 @@ async fn test_challenge_client_early_disconnect_cleans_up_queue_permits() {
         temperature: None,
         top_p: None,
         stop: None,
+        enable_thinking: None,
+        reasoning_effort: None,
     };
     let resp = OpenAiAdapter::handle_chat_completions(final_req, runtime).await;
     assert_eq!(

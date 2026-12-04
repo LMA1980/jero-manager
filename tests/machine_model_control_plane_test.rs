@@ -595,6 +595,8 @@ async fn test_sustained_anomaly_emits_attributed_event_and_triggers_llm_reasonin
                 temperature: None,
                 top_p: None,
                 stop: None,
+                enable_thinking: None,
+                reasoning_effort: None,
             };
             let chat_http = server
                 .route_request(jero_manager::protocol::HttpRequest::new(
@@ -791,6 +793,8 @@ async fn test_chained_pipeline_ttm_to_ft_transformer_to_llm() {
                 temperature: None,
                 top_p: None,
                 stop: None,
+                enable_thinking: None,
+                reasoning_effort: None,
             })
             .expect("serialize stage 3 chat"),
         ))

@@ -23,7 +23,7 @@ use jero_core::error::K3Error;
 use jero_tokenizer::ThinkingDelta;
 
 use crate::error::ManagerError;
-use crate::prompt::normalize_guardrail_input;
+use crate::prompt::{ChatMessage, ChatTemplateOptions, normalize_guardrail_input};
 use crate::protocol::ThinkingTagParser;
 pub use crate::protocol::openai::audit_generated_tool_call;
 use crate::protocol::types::{
@@ -214,15 +214,31 @@ impl ClaudeAdapter {
         // 3. Canonical prompt translation (`UnifiedPrompt`) + UTF-8 guardrail normalization
         let canonical_prompt =
             normalize_guardrail_input(&Self::translate_to_canonical_prompt(&req));
+        let mut chat_messages = Vec::with_capacity(req.messages.len() + 1);
+        if let Some(ref sys) = req.system {
+            let sys_text = normalize_guardrail_input(&sys.as_text());
+            if !sys_text.is_empty() {
+                chat_messages.push(ChatMessage::system(sys_text));
+            }
+        }
+        for msg in &req.messages {
+            let text = normalize_guardrail_input(&msg.content.as_text());
+            chat_messages.push(ChatMessage::new(msg.role.as_str(), text));
+        }
+        let enable_thinking = req.thinking.as_ref().map(|t| t.r#type == "enabled");
+        let template_options = ChatTemplateOptions {
+            add_generation_prompt: true,
+            enable_thinking,
+        };
 
         // 4. Tokenization & Context Window Admission Bounds check (ADR-027, US-24 Scenario 3)
-        let token_count = match runtime.dispatch_tokenize_prompt(
+        let token_count = match runtime.dispatch_prepare_messages(
             &req.model,
-            &canonical_prompt,
-            true,
+            chat_messages,
+            template_options,
             n_ctx,
         ) {
-            Ok(tokens) => tokens.len(),
+            Ok(prep) => prep.token_count(),
             Err(e) => {
                 let is_overflow = format!("{e}").contains("context_length_exceeded");
                 if is_overflow {

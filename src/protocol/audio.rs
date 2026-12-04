@@ -10,9 +10,8 @@ use std::sync::Arc;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use jero_arch_whisper::{
-    WHISPER_EOT_TOKEN, WHISPER_NO_TIMESTAMPS_TOKEN_V2, WHISPER_NO_TIMESTAMPS_TOKEN_V3,
-    WHISPER_SAMPLE_RATE, WHISPER_SOT_TOKEN, WHISPER_TRANSCRIBE_TOKEN_V2,
-    WHISPER_TRANSCRIBE_TOKEN_V3, WHISPER_VOCAB_V3, WhisperRecipe, WhisperVariant,
+    WHISPER_EN_TOKEN, WHISPER_EOT_TOKEN, WHISPER_SAMPLE_RATE, WHISPER_SOT_TOKEN,
+    WHISPER_TRANSCRIBE_TOKEN_V2, WhisperRecipe, WhisperVariant,
 };
 use jero_core::{ArchRecipe, ExecutionContext, GgufFile, SafeTensorsFile};
 use jero_tokenizer::Tokenizer;
@@ -640,6 +639,7 @@ fn run_whisper_recipe_on_weights(
     weights: &dyn jero_core::ModelWeights,
     pcm_16khz: &[f32],
     tokenizer: Option<&dyn Tokenizer>,
+    language: Option<&str>,
 ) -> Result<(String, Vec<u32>), ManagerError> {
     let (mel, n_frames) = recipe
         .pcm_to_log_mel(pcm_16khz, Some(weights))
@@ -648,12 +648,16 @@ fn run_whisper_recipe_on_weights(
     let n_ctx = recipe.n_text_ctx.clamp(8, 448);
     let self_kv_len = recipe.self_attn_kv_len(n_ctx).map_err(map_k3_error)?;
 
-    let (transcribe_tok, no_ts_tok) = if recipe.n_vocab >= WHISPER_VOCAB_V3 {
-        (WHISPER_TRANSCRIBE_TOKEN_V3, WHISPER_NO_TIMESTAMPS_TOKEN_V3)
-    } else {
-        (WHISPER_TRANSCRIBE_TOKEN_V2, WHISPER_NO_TIMESTAMPS_TOKEN_V2)
-    };
-    let prompt_tokens = [WHISPER_SOT_TOKEN, transcribe_tok, no_ts_tok];
+    let mut prompt_tokens = recipe.default_sot_prompt();
+    if let (Some(lang), Some(tok)) = (language.map(str::trim).filter(|l| !l.is_empty()), tokenizer)
+        && !lang.eq_ignore_ascii_case("en")
+        && let Ok(lang_ids) = tok.encode(&format!("<|{lang}|>"))
+        && lang_ids.len() == 1
+        && lang_ids[0] >= WHISPER_SOT_TOKEN
+        && usize::try_from(lang_ids[0]).is_ok_and(|id| id < recipe.n_vocab)
+    {
+        prompt_tokens[1] = lang_ids[0];
+    }
     let mut logits = vec![0.0_f32; recipe.n_vocab];
     let mut self_kv = vec![0.0_f32; self_kv_len];
     let mut cross_kv = vec![0.0_f32; cross_kv_len];
@@ -759,6 +763,7 @@ fn build_simulated_whisper_transcription(
         } else {
             vec![
                 WHISPER_SOT_TOKEN,
+                WHISPER_EN_TOKEN,
                 WHISPER_TRANSCRIBE_TOKEN_V2,
                 WHISPER_EOT_TOKEN,
             ]
@@ -831,11 +836,23 @@ pub(crate) fn compute_whisper_transcription(
         let (text, tokens) = if is_st {
             let st = SafeTensorsFile::from_bytes(&bytes).map_err(map_k3_error)?;
             let recipe = WhisperRecipe::from_safetensors(&st).map_err(map_k3_error)?;
-            run_whisper_recipe_on_weights(&recipe, &st, pcm_16khz, tokenizer)?
+            run_whisper_recipe_on_weights(
+                &recipe,
+                &st,
+                pcm_16khz,
+                tokenizer,
+                req.language.as_deref(),
+            )?
         } else {
             let gguf = GgufFile::parse(&bytes).map_err(map_k3_error)?;
             let recipe = WhisperRecipe::from_gguf(&gguf).map_err(map_k3_error)?;
-            run_whisper_recipe_on_weights(&recipe, &gguf, pcm_16khz, tokenizer)?
+            run_whisper_recipe_on_weights(
+                &recipe,
+                &gguf,
+                pcm_16khz,
+                tokenizer,
+                req.language.as_deref(),
+            )?
         };
 
         #[expect(

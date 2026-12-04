@@ -303,7 +303,7 @@ pub enum OpenAiStop {
 }
 
 /// Request body for OpenAI `POST /v1/chat/completions` (US-23).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct OpenAiChatRequest {
     /// Target model identifier.
     pub model: String,
@@ -333,6 +333,68 @@ pub struct OpenAiChatRequest {
     /// Optional stop sequences.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stop: Option<OpenAiStop>,
+    /// Optional thinking/reasoning toggle (`Some(false)` suppresses `<think>` on `Qwen3`/`Dory`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_thinking: Option<bool>,
+    /// Optional reasoning effort hint (`"low"`, `"medium"`, `"high"` for `Dory`/`Qwen3`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+}
+
+/// Request body for OpenAI `POST /v1/completions` (raw prompt completion).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct OpenAiCompletionRequest {
+    /// Target model identifier.
+    pub model: String,
+    /// Raw completion prompt text.
+    pub prompt: String,
+    /// Whether to stream partial text deltas via SSE.
+    #[serde(default)]
+    pub stream: Option<bool>,
+    /// Maximum completion tokens.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u32>,
+    /// Sampling temperature.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f32>,
+    /// Nucleus sampling probability.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub top_p: Option<f32>,
+    /// Optional stop sequences.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stop: Option<OpenAiStop>,
+    /// Whether to echo back the prompt before completion text.
+    #[serde(default)]
+    pub echo: Option<bool>,
+}
+
+/// Individual choice in a synchronous or streaming OpenAI `/v1/completions` response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenAiCompletionChoice {
+    /// Generated or echoed text fragment.
+    pub text: String,
+    /// Choice index (0-indexed).
+    pub index: u32,
+    /// Finish reason: `"stop"`, `"length"`, or `None` while streaming.
+    pub finish_reason: Option<String>,
+}
+
+/// Response payload for OpenAI `POST /v1/completions`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenAiCompletionResponse {
+    /// Unique completion identifier (`cmpl-...`).
+    pub id: String,
+    /// Object type (`"text_completion"`).
+    pub object: String,
+    /// Unix creation timestamp.
+    pub created: u64,
+    /// Model name that served generation.
+    pub model: String,
+    /// Generated choices array.
+    pub choices: Vec<OpenAiCompletionChoice>,
+    /// Token usage stats (present on final/non-streaming responses).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage: Option<OpenAiUsage>,
 }
 
 /// Token usage metadata in OpenAI responses.

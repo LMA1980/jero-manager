@@ -145,6 +145,8 @@ async fn test_us23_chat_completions_non_streaming_json() {
         temperature: Some(0.7),
         top_p: Some(0.9),
         stop: None,
+        enable_thinking: None,
+        reasoning_effort: None,
     };
 
     let resp = OpenAiAdapter::handle_chat_completions(req, runtime).await;
@@ -193,6 +195,8 @@ async fn test_us23_chat_completions_streaming_sse_lifecycle() {
         temperature: None,
         top_p: None,
         stop: None,
+        enable_thinking: None,
+        reasoning_effort: None,
     };
 
     let resp = OpenAiAdapter::handle_chat_completions(req, runtime).await;
@@ -277,6 +281,8 @@ async fn test_us23_tool_calls_passthrough_without_server_execution() {
         temperature: None,
         top_p: None,
         stop: None,
+        enable_thinking: None,
+        reasoning_effort: None,
     };
 
     let resp_non_stream =
@@ -313,6 +319,8 @@ async fn test_us23_tool_calls_passthrough_without_server_execution() {
         temperature: None,
         top_p: None,
         stop: None,
+        enable_thinking: None,
+        reasoning_effort: None,
     };
 
     let resp_stream = OpenAiAdapter::handle_chat_completions(req_stream, runtime).await;
@@ -377,6 +385,8 @@ async fn test_us23_context_length_exceeded_returns_400_without_silent_truncation
         temperature: None,
         top_p: None,
         stop: None,
+        enable_thinking: None,
+        reasoning_effort: None,
     };
 
     let resp = OpenAiAdapter::handle_chat_completions(req, runtime).await;
@@ -444,6 +454,8 @@ async fn test_us23_queue_saturation_returns_429_with_retry_after() {
         temperature: None,
         top_p: None,
         stop: None,
+        enable_thinking: None,
+        reasoning_effort: None,
     };
 
     let resp = OpenAiAdapter::handle_chat_completions(req, runtime).await;
@@ -479,6 +491,8 @@ async fn test_us23_unknown_model_returns_404_not_found() {
         temperature: None,
         top_p: None,
         stop: None,
+        enable_thinking: None,
+        reasoning_effort: None,
     };
 
     let resp = OpenAiAdapter::handle_chat_completions(req, runtime).await;

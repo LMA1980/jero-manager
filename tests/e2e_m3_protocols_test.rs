@@ -472,6 +472,8 @@ async fn test_tier1_us23_openai_chat_sync_and_sse_streaming() {
         temperature: None,
         top_p: None,
         stop: None,
+        enable_thinking: None,
+        reasoning_effort: None,
     };
     let sync_body = serde_json::to_vec(&sync_req).unwrap();
     let http_req = HttpRequest::new("POST", "/v1/chat/completions", sync_body);
@@ -503,6 +505,8 @@ async fn test_tier1_us23_openai_chat_sync_and_sse_streaming() {
         temperature: None,
         top_p: None,
         stop: None,
+        enable_thinking: None,
+        reasoning_effort: None,
     };
     let stream_body = serde_json::to_vec(&stream_req).unwrap();
     let http_req = HttpRequest::new("POST", "/v1/chat/completions", stream_body);
@@ -561,6 +565,8 @@ async fn test_tier1_us23_openai_tool_calls_passthrough() {
         temperature: None,
         top_p: None,
         stop: None,
+        enable_thinking: None,
+        reasoning_effort: None,
     };
     let body = serde_json::to_vec(&req).unwrap();
     let resp = server
@@ -633,6 +639,8 @@ async fn test_tier1_us23_openai_queue_feedback_and_429_retry() {
         temperature: None,
         top_p: None,
         stop: None,
+        enable_thinking: None,
+        reasoning_effort: None,
     };
     let body = serde_json::to_vec(&req).unwrap();
     let resp = server
@@ -697,6 +705,8 @@ async fn test_tier1_us23_openai_context_overflow_400_error() {
         temperature: None,
         top_p: None,
         stop: None,
+        enable_thinking: None,
+        reasoning_effort: None,
     };
     let body = serde_json::to_vec(&req).unwrap();
     let resp = server
@@ -744,6 +754,8 @@ async fn test_tier2_us23_openai_sse_client_early_disconnect() {
         temperature: None,
         top_p: None,
         stop: None,
+        enable_thinking: None,
+        reasoning_effort: None,
     };
     let body = serde_json::to_vec(&stream_req).unwrap();
     let resp = server
@@ -784,6 +796,8 @@ async fn test_tier2_us23_openai_empty_tool_definitions() {
         temperature: None,
         top_p: None,
         stop: None,
+        enable_thinking: None,
+        reasoning_effort: None,
     };
     let body = serde_json::to_vec(&req).unwrap();
     let resp = server
@@ -843,6 +857,8 @@ async fn test_tier2_us23_openai_prompt_exactly_n_ctx() {
         temperature: None,
         top_p: None,
         stop: None,
+        enable_thinking: None,
+        reasoning_effort: None,
     };
     let body = serde_json::to_vec(&req).unwrap();
     let resp = server
@@ -927,6 +943,8 @@ async fn test_tier2_us23_openai_queue_saturation_retry_after_header() {
         temperature: None,
         top_p: None,
         stop: None,
+        enable_thinking: None,
+        reasoning_effort: None,
     };
     let body = serde_json::to_vec(&req).unwrap();
     let resp = server

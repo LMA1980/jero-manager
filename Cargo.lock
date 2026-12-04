@@ -61,6 +61,7 @@ checksum = "3019c0b8d883a8a17df3129e417ef463c087807d245e8881a31d583dee1c0519"
 dependencies = [
  "cfg-if",
  "const-random",
+ "getrandom 0.3.4",
  "getrandom 0.4.3",
  "once_cell",
  "version_check",
@@ -1045,7 +1046,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1531,16 +1532,17 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 [[package]]
 name = "jero-arch-encoder"
 version = "0.1.0"
-source = "git+https://github.com/LMA1980/jero-arch-encoder.git?branch=main#fc5a10c4fded93a09dbb0e9451d269b62c296408"
+source = "git+https://github.com/LMA1980/jero-arch-encoder.git?branch=main#b9e3d0b3b04fd31997ee084a79873c9f3324712e"
 dependencies = [
  "jero-core",
  "jero-kernels-rvv",
+ "rayon",
 ]
 
 [[package]]
 name = "jero-arch-mistral"
 version = "0.1.0"
-source = "git+https://github.com/LMA1980/jero-arch-mistral.git?branch=main#77da6b0c5d11bd045fbf218d80b2ce1649f2ddea"
+source = "git+https://github.com/LMA1980/jero-arch-mistral.git?branch=main#ebee3badcdee4c9572910913479d77563a676e63"
 dependencies = [
  "jero-core",
  "rayon",
@@ -1549,7 +1551,7 @@ dependencies = [
 [[package]]
 name = "jero-arch-qwen"
 version = "0.1.0"
-source = "git+https://github.com/LMA1980/jero-arch-qwen.git?branch=main#e683e895a9ebf566af19269c4247d6d976e3fb4f"
+source = "git+https://github.com/LMA1980/jero-arch-qwen.git?branch=main#d0d51f2551999aa74abc4eadce83f4d05e80c1fa"
 dependencies = [
  "jero-core",
  "jero-kernels-rvv",
@@ -1559,25 +1561,27 @@ dependencies = [
 [[package]]
 name = "jero-arch-vision"
 version = "0.1.0"
-source = "git+https://github.com/LMA1980/jero-arch-vision.git?branch=main#929f624ae985bcdb117f10a7a421509cc9cdcf01"
+source = "git+https://github.com/LMA1980/jero-arch-vision.git?branch=main#1ea60935abc378d504be1883d125966ad0f8fe63"
 dependencies = [
  "jero-core",
  "jero-kernels-rvv",
+ "rayon",
 ]
 
 [[package]]
 name = "jero-arch-whisper"
 version = "0.1.0"
-source = "git+https://github.com/LMA1980/jero-arch-whisper.git?branch=main#0421980ba58a6cc5981dffde64503200d7dfaeec"
+source = "git+https://github.com/LMA1980/jero-arch-whisper.git?branch=main#ec3e3d7aa5311d6273c49c21b0dea4024ffafe6e"
 dependencies = [
  "jero-core",
  "jero-kernels-rvv",
+ "rayon",
 ]
 
 [[package]]
 name = "jero-core"
 version = "0.1.0"
-source = "git+https://github.com/LMA1980/jero-core.git?branch=main#34381851e9e8f3a328655ae30299cd28e1011acc"
+source = "git+https://github.com/LMA1980/jero-core.git?branch=main#3c011e290000338e7a9e55cf04cf58ff5c902287"
 dependencies = [
  "arrow-array 59.3.3",
  "arrow-buffer 59.3.3",
@@ -1593,15 +1597,16 @@ dependencies = [
 [[package]]
 name = "jero-kernels-rvv"
 version = "0.1.0"
-source = "git+https://github.com/LMA1980/jero-kernels-rvv.git?branch=main#d28aea39102c776d0deec4816fd991d303b5fa36"
+source = "git+https://github.com/LMA1980/jero-kernels-rvv.git?branch=main#af13d6ac2b23b0a775bb2fee87bcd9a522fd1a2e"
 dependencies = [
  "jero-core",
+ "rayon",
 ]
 
 [[package]]
 name = "jero-kv-cache"
 version = "0.1.0"
-source = "git+https://github.com/LMA1980/jero-kv-cache.git?branch=main#c2803d049760b18ec18e9622f4e20bad7ab3153a"
+source = "git+https://github.com/LMA1980/jero-kv-cache.git?branch=main#56fda8b60ca8b5a3c489ab6197b202ab2cfd9b4b"
 dependencies = [
  "arrow-array 59.3.3",
  "arrow-buffer 59.3.3",
@@ -1609,6 +1614,7 @@ dependencies = [
  "fory-derive",
  "jero-core",
  "libc",
+ "mu-ci-isolation",
  "sendfd",
  "serde",
  "serde_json",
@@ -1654,9 +1660,12 @@ dependencies = [
 [[package]]
 name = "jero-tokenizer"
 version = "0.1.0"
-source = "git+https://github.com/LMA1980/jero-tokenizer.git?branch=main#c03fea579bea3a6008ae13e00f2926185124f5c5"
+source = "git+https://github.com/LMA1980/jero-tokenizer.git?branch=main#e69f12f693402b6a3b43ae95fc8ca025455afda9"
 dependencies = [
  "jero-core",
+ "regex",
+ "serde_json",
+ "unicode-normalization",
 ]
 
 [[package]]
@@ -2672,7 +2681,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3363,6 +3372,15 @@ name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
+
+[[package]]
+name = "unicode-normalization"
+version = "0.1.26"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "75cd3fb03d5288b3ba9a1ee103ac7e9cbb59f0b03d64f8ddfcc04dd42758a85d"
+dependencies = [
+ "tinyvec",
+]
 
 [[package]]
 name = "unicode-segmentation"

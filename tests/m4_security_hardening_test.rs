@@ -1048,6 +1048,8 @@ async fn test_inline_and_standalone_guardrail_gate() {
         temperature: None,
         top_p: None,
         stop: None,
+        enable_thinking: None,
+        reasoning_effort: None,
     };
     let ok_openai_resp =
         OpenAiAdapter::handle_chat_completions(ok_openai, Arc::clone(&runtime)).await;
@@ -1097,6 +1099,8 @@ async fn test_fail_closed_pre_and_post_tool_call_guardrail() {
             temperature: None,
             top_p: None,
             stop: None,
+            enable_thinking: None,
+            reasoning_effort: None,
         };
         let resp = OpenAiAdapter::handle_chat_completions(req, Arc::clone(&runtime)).await;
         assert_eq!(resp.status, 403);
@@ -1136,6 +1140,8 @@ async fn test_fail_closed_pre_and_post_tool_call_guardrail() {
         temperature: None,
         top_p: None,
         stop: None,
+        enable_thinking: None,
+        reasoning_effort: None,
     };
     let tool_resp =
         OpenAiAdapter::handle_chat_completions(unsafe_tool_openai, Arc::clone(&runtime)).await;
@@ -1154,6 +1160,8 @@ async fn test_fail_closed_pre_and_post_tool_call_guardrail() {
         temperature: None,
         top_p: None,
         stop: None,
+        enable_thinking: None,
+        reasoning_effort: None,
     };
     let fail_closed_resp =
         OpenAiAdapter::handle_chat_completions(benign_openai, Arc::clone(&runtime)).await;
@@ -1186,6 +1194,8 @@ async fn test_preflight_guardrail_fails_closed() {
         temperature: None,
         top_p: None,
         stop: None,
+        enable_thinking: None,
+        reasoning_effort: None,
     };
     let boundary_resp =
         OpenAiAdapter::handle_chat_completions(threshold_req, Arc::clone(&runtime)).await;
@@ -1240,6 +1250,8 @@ async fn test_preflight_guardrail_fails_closed() {
             temperature: None,
             top_p: None,
             stop: None,
+            enable_thinking: None,
+            reasoning_effort: None,
         },
         Arc::clone(&runtime),
     )
