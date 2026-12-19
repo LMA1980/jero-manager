@@ -61,6 +61,7 @@ checksum = "3019c0b8d883a8a17df3129e417ef463c087807d245e8881a31d583dee1c0519"
 dependencies = [
  "cfg-if",
  "const-random",
+ "getrandom 0.3.4",
  "getrandom 0.4.3",
  "once_cell",
  "version_check",
@@ -1045,7 +1046,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1541,7 +1542,7 @@ dependencies = [
 [[package]]
 name = "jero-arch-mistral"
 version = "0.1.0"
-source = "git+https://github.com/LMA1980/jero-arch-mistral.git?branch=main#2d02a52d5e5efc9c4e94ae57484f1bdc082c553b"
+source = "git+https://github.com/LMA1980/jero-arch-mistral.git?branch=main#99fb3fdf564263dcc32b8cb2b1b1b138c7756d88"
 dependencies = [
  "jero-core",
  "rayon",
@@ -1550,7 +1551,7 @@ dependencies = [
 [[package]]
 name = "jero-arch-qwen"
 version = "0.1.0"
-source = "git+https://github.com/LMA1980/jero-arch-qwen.git?branch=main#251664a691976a544900ad95bb149c259274bbd8"
+source = "git+https://github.com/LMA1980/jero-arch-qwen.git?branch=main#e0fb4105b78808e84fcd1d3a35636d12441d25a5"
 dependencies = [
  "jero-core",
  "jero-kernels-rvv",
@@ -1580,7 +1581,7 @@ dependencies = [
 [[package]]
 name = "jero-core"
 version = "0.1.0"
-source = "git+https://github.com/LMA1980/jero-core.git?branch=main#3c011e290000338e7a9e55cf04cf58ff5c902287"
+source = "git+https://github.com/LMA1980/jero-core.git?branch=main#17c99026cbcf07493e20ff27ee3deffc3a72a52d"
 dependencies = [
  "arrow-array 59.3.3",
  "arrow-buffer 59.3.3",
@@ -1596,7 +1597,7 @@ dependencies = [
 [[package]]
 name = "jero-kernels-rvv"
 version = "0.1.0"
-source = "git+https://github.com/LMA1980/jero-kernels-rvv.git?branch=main#8ce82cf54ecbd1fee90c4fc994f8b9e85803580d"
+source = "git+https://github.com/LMA1980/jero-kernels-rvv.git?branch=main#b45cf77edb3c3673e356905a5bef2a58d895215e"
 dependencies = [
  "jero-core",
  "rayon",
@@ -2680,7 +2681,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
