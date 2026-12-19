@@ -61,7 +61,6 @@ checksum = "3019c0b8d883a8a17df3129e417ef463c087807d245e8881a31d583dee1c0519"
 dependencies = [
  "cfg-if",
  "const-random",
- "getrandom 0.3.4",
  "getrandom 0.4.3",
  "once_cell",
  "version_check",
@@ -1551,7 +1550,7 @@ dependencies = [
 [[package]]
 name = "jero-arch-qwen"
 version = "0.1.0"
-source = "git+https://github.com/LMA1980/jero-arch-qwen.git?branch=main#e0fb4105b78808e84fcd1d3a35636d12441d25a5"
+source = "git+https://github.com/LMA1980/jero-arch-qwen.git?branch=main#1075b24fcabcf696ac8b6206bb7575598c3c657c"
 dependencies = [
  "jero-core",
  "jero-kernels-rvv",
@@ -1597,7 +1596,7 @@ dependencies = [
 [[package]]
 name = "jero-kernels-rvv"
 version = "0.1.0"
-source = "git+https://github.com/LMA1980/jero-kernels-rvv.git?branch=main#b45cf77edb3c3673e356905a5bef2a58d895215e"
+source = "git+https://github.com/LMA1980/jero-kernels-rvv.git?branch=main#076ec72318a615cd10f4769498653f71dd771cfc"
 dependencies = [
  "jero-core",
  "rayon",
