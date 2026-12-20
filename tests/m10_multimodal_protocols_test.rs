@@ -94,7 +94,9 @@ fn response_body_bytes(resp: jero_manager::protocol::HttpResponse) -> (u16, Stri
         .unwrap_or_default();
     let bytes = match resp.body {
         HttpResponseBody::Bytes(b) => b,
-        HttpResponseBody::Stream(_) => panic!("unexpected streaming response body"),
+        HttpResponseBody::Stream(_) | HttpResponseBody::BinaryStream(_) => {
+            panic!("unexpected streaming response body")
+        }
     };
     (status, content_type, bytes)
 }

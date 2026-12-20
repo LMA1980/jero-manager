@@ -278,6 +278,7 @@ pub struct ProtocolServer {
     config: ProtocolServerConfig,
     runtime: Arc<ControlPlaneRuntime>,
     mr_config: ModelRunnerEndpointConfig,
+    media_jobs: Arc<super::media::MediaJobStore>,
 }
 
 impl ProtocolServer {
@@ -288,6 +289,10 @@ impl ProtocolServer {
             config,
             runtime,
             mr_config: ModelRunnerEndpointConfig::default(),
+            media_jobs: Arc::new(
+                super::media::MediaJobStore::open_in_memory()
+                    .expect("in-memory media job duckdb initializes"),
+            ),
         }
     }
 
@@ -302,7 +307,17 @@ impl ProtocolServer {
             config,
             runtime,
             mr_config,
+            media_jobs: Arc::new(
+                super::media::MediaJobStore::open_in_memory()
+                    .expect("in-memory media job duckdb initializes"),
+            ),
         }
+    }
+
+    /// Accesses the shared DuckDB-backed async media job store.
+    #[must_use]
+    pub fn media_jobs(&self) -> &Arc<super::media::MediaJobStore> {
+        &self.media_jobs
     }
 
     /// Replaces the active `Model-Runner` endpoint configuration.
@@ -382,6 +397,300 @@ impl ProtocolServer {
             super::embeddings::handle_rerank(req, Arc::clone(&self.runtime)).await
         } else if path == "/v1/audio/transcriptions" || path == "/audio/transcriptions" {
             super::audio::handle_audio_transcriptions(req, Arc::clone(&self.runtime)).await
+        } else if path == "/v1/audio/speech" {
+            super::audio_gen::handle_audio_speech(
+                req,
+                peer_ip,
+                Arc::clone(&self.runtime),
+                &self.mr_config,
+            )
+            .await
+        } else if path == "/v1/audio/generations" {
+            super::audio_gen::handle_audio_generations(
+                req,
+                peer_ip,
+                Arc::clone(&self.runtime),
+                &self.mr_config,
+            )
+            .await
+        } else if path == "/v1/audio/translations" {
+            super::audio_gen::handle_audio_translations(req, Arc::clone(&self.runtime)).await
+        } else if path == "/v1/audio/diarizations" {
+            super::audio_gen::handle_audio_diarizations(req).await
+        } else if path == "/v1/audio/separations" {
+            super::audio_gen::handle_audio_separations(req).await
+        } else if path == "/v1/audio/speech-to-speech" {
+            super::audio_gen::handle_speech_to_speech(
+                req,
+                peer_ip,
+                Arc::clone(&self.runtime),
+                &self.mr_config,
+            )
+            .await
+        } else if path == "/v1/images/generations" {
+            super::media::handle_image_generations(
+                req,
+                peer_ip,
+                Arc::clone(&self.runtime),
+                &self.mr_config,
+                Arc::clone(&self.media_jobs),
+            )
+            .await
+        } else if path == "/v1/images/edits" {
+            super::media::handle_image_edits(
+                req,
+                peer_ip,
+                Arc::clone(&self.runtime),
+                &self.mr_config,
+                Arc::clone(&self.media_jobs),
+            )
+            .await
+        } else if path == "/v1/images/upscale" {
+            super::media::handle_image_upscale(
+                req,
+                peer_ip,
+                Arc::clone(&self.runtime),
+                &self.mr_config,
+                Arc::clone(&self.media_jobs),
+            )
+            .await
+        } else if path == "/v1/graphics/svg" {
+            super::media::handle_graphics_svg(
+                req,
+                peer_ip,
+                Arc::clone(&self.runtime),
+                &self.mr_config,
+            )
+            .await
+        } else if path == "/v1/videos/generations" {
+            super::media::handle_video_generations(
+                req,
+                peer_ip,
+                Arc::clone(&self.runtime),
+                &self.mr_config,
+                Arc::clone(&self.media_jobs),
+            )
+            .await
+        } else if let Some(rest) = path.strip_prefix("/v1/videos/") {
+            let (id, dl) = match rest.strip_suffix("/artifact") {
+                Some(id) => (id, true),
+                None => (rest, false),
+            };
+            super::media::handle_media_job_lookup(
+                req,
+                peer_ip,
+                &self.mr_config,
+                Arc::clone(&self.media_jobs),
+                id,
+                dl,
+            )
+            .await
+        } else if path == "/v1/3d/generations" {
+            super::media::handle_3d_generations(
+                req,
+                peer_ip,
+                Arc::clone(&self.runtime),
+                &self.mr_config,
+                Arc::clone(&self.media_jobs),
+            )
+            .await
+        } else if let Some(rest) = path.strip_prefix("/v1/3d/") {
+            let (id, dl) = match rest.strip_suffix("/artifact") {
+                Some(id) => (id, true),
+                None => (rest, false),
+            };
+            super::media::handle_media_job_lookup(
+                req,
+                peer_ip,
+                &self.mr_config,
+                Arc::clone(&self.media_jobs),
+                id,
+                dl,
+            )
+            .await
+        } else if let Some(digest) = path.strip_prefix("/v1/media/blobs/") {
+            super::media::handle_media_blob_download(
+                req,
+                peer_ip,
+                &self.mr_config,
+                Arc::clone(&self.media_jobs),
+                digest,
+            )
+            .await
+        } else if path == "/v1/vision/detections" {
+            super::spatial_vision::handle_vision_detections(req).await
+        } else if path == "/v1/vision/segmentations" {
+            super::spatial_vision::handle_vision_segmentations(req).await
+        } else if path == "/v1/vision/depth" {
+            super::spatial_vision::handle_vision_depth(req).await
+        } else if path == "/v1/vision/ocr" {
+            super::spatial_vision::handle_vision_ocr(req).await
+        } else if path == "/v1/nlp/tokens" {
+            super::nlp_science::handle_nlp_tokens(req).await
+        } else if path == "/v1/nlp/extractive-qa" {
+            super::nlp_science::handle_nlp_extractive_qa(req).await
+        } else if path == "/v1/nlp/zero-shot" {
+            super::nlp_science::handle_nlp_zero_shot(req).await
+        } else if path == "/v1/qoe/evaluate" {
+            super::qoe::handle_qoe_evaluate(
+                req,
+                peer_ip,
+                Arc::clone(&self.runtime),
+                &self.mr_config,
+            )
+            .await
+        } else if path == "/v1/video/enhance" {
+            super::qoe::handle_video_enhance(
+                req,
+                peer_ip,
+                Arc::clone(&self.runtime),
+                &self.mr_config,
+            )
+            .await
+        } else if path == "/v1/audio/enhance" {
+            super::qoe::handle_audio_enhance(
+                req,
+                peer_ip,
+                Arc::clone(&self.runtime),
+                &self.mr_config,
+            )
+            .await
+        } else if path == "/v1/literature/narrate" {
+            super::qoe::handle_literature_narrate(
+                req,
+                peer_ip,
+                Arc::clone(&self.runtime),
+                &self.mr_config,
+            )
+            .await
+        } else if path == "/v1/ui/audit" {
+            super::qoe::handle_ui_audit(req, peer_ip, Arc::clone(&self.runtime), &self.mr_config)
+                .await
+        } else if path == "/v1/code/next-edit" {
+            super::qoe::handle_code_next_edit(
+                req,
+                peer_ip,
+                Arc::clone(&self.runtime),
+                &self.mr_config,
+            )
+            .await
+        } else if path == "/v1/recommendations/rerank" {
+            super::qoe::handle_recommendations_rerank(
+                req,
+                peer_ip,
+                Arc::clone(&self.runtime),
+                &self.mr_config,
+            )
+            .await
+        } else if path == "/v1/cad/synthesize" {
+            super::cad::handle_cad_synthesize(
+                req,
+                peer_ip,
+                Arc::clone(&self.runtime),
+                &self.mr_config,
+                Arc::clone(&self.media_jobs),
+            )
+            .await
+        } else if path == "/v1/cad/verify-dfm" {
+            super::cad::handle_cad_verify_dfm(
+                req,
+                peer_ip,
+                Arc::clone(&self.runtime),
+                &self.mr_config,
+            )
+            .await
+        } else if path == "/v1/cad/diff" {
+            super::cad::handle_cad_diff(
+                req,
+                peer_ip,
+                Arc::clone(&self.runtime),
+                &self.mr_config,
+                Arc::clone(&self.media_jobs),
+            )
+            .await
+        } else if path == "/v1/cad/nest" {
+            super::cad::handle_cad_nest(req, peer_ip, Arc::clone(&self.runtime), &self.mr_config)
+                .await
+        } else if path == "/v1/security/provenance/verify" {
+            super::provenance::handle_provenance_verify(
+                req,
+                peer_ip,
+                Arc::clone(&self.runtime),
+                &self.mr_config,
+            )
+            .await
+        } else if path == "/v1/robotics/act" {
+            super::verticals::handle_robotics_act(
+                req,
+                peer_ip,
+                Arc::clone(&self.runtime),
+                &self.mr_config,
+            )
+            .await
+        } else if path == "/v1/avatars/animate" {
+            super::verticals::handle_avatars_animate(
+                req,
+                peer_ip,
+                Arc::clone(&self.runtime),
+                &self.mr_config,
+            )
+            .await
+        } else if path == "/v1/photography/develop" {
+            super::verticals::handle_photography_develop(
+                req,
+                peer_ip,
+                Arc::clone(&self.runtime),
+                &self.mr_config,
+            )
+            .await
+        } else if path == "/v1/clinical/segment-3d" {
+            super::verticals::handle_clinical_segment_3d(
+                req,
+                peer_ip,
+                Arc::clone(&self.runtime),
+                &self.mr_config,
+            )
+            .await
+        } else if path == "/v1/clinical/biosignals" {
+            super::verticals::handle_clinical_biosignals(
+                req,
+                peer_ip,
+                Arc::clone(&self.runtime),
+                &self.mr_config,
+            )
+            .await
+        } else if path == "/v1/assistive/sign-translate" {
+            super::verticals::handle_assistive_sign_translate(
+                req,
+                peer_ip,
+                Arc::clone(&self.runtime),
+                &self.mr_config,
+            )
+            .await
+        } else if path == "/v1/pedagogy/tutor" {
+            super::verticals::handle_pedagogy_tutor(
+                req,
+                peer_ip,
+                Arc::clone(&self.runtime),
+                &self.mr_config,
+            )
+            .await
+        } else if path == "/v1/geospatial/analyze-tile" {
+            super::verticals::handle_geospatial_analyze_tile(
+                req,
+                peer_ip,
+                Arc::clone(&self.runtime),
+                &self.mr_config,
+            )
+            .await
+        } else if path == "/v1/optimize/solve" {
+            super::verticals::handle_optimize_solve(
+                req,
+                peer_ip,
+                Arc::clone(&self.runtime),
+                &self.mr_config,
+            )
+            .await
         } else if path == "/v1/guardrail/evaluate" || path == "/guardrail/evaluate" {
             handle_guardrail_evaluate(req, Arc::clone(&self.runtime)).await
         } else if path == "/v1/machine/infer" || path == "/machine/infer" {
@@ -562,15 +871,18 @@ impl ProtocolServer {
     {
         let status_reason = match resp.status {
             200 => "OK",
+            202 => "Accepted",
             400 => "Bad Request",
             401 => "Unauthorized",
             403 => "Forbidden",
             404 => "Not Found",
             405 => "Method Not Allowed",
+            410 => "Gone",
             413 => "Payload Too Large",
             415 => "Unsupported Media Type",
             422 => "Unprocessable Entity",
             429 => "Too Many Requests",
+            499 => "Client Closed Request",
             500 => "Internal Server Error",
             503 => "Service Unavailable",
             529 => "Overloaded",
@@ -613,6 +925,26 @@ impl ProtocolServer {
                 }
 
                 // Final terminating chunk (0\r\n\r\n)
+                stream.write_all(b"0\r\n\r\n").await?;
+                stream.flush().await?;
+            }
+            HttpResponseBody::BinaryStream(mut rx) => {
+                head.push_str("Transfer-Encoding: chunked\r\n\r\n");
+                stream.write_all(head.as_bytes()).await?;
+                stream.flush().await?;
+
+                while let Some(chunk) = rx.recv().await {
+                    let chunk_len = chunk.len();
+                    if chunk_len == 0 {
+                        continue;
+                    }
+                    let chunk_header = format!("{chunk_len:X}\r\n");
+                    stream.write_all(chunk_header.as_bytes()).await?;
+                    stream.write_all(&chunk).await?;
+                    stream.write_all(b"\r\n").await?;
+                    stream.flush().await?;
+                }
+
                 stream.write_all(b"0\r\n\r\n").await?;
                 stream.flush().await?;
             }
@@ -830,6 +1162,63 @@ pub async fn handle_machine_infer(
         Ok(parsed) => parsed,
         Err(e) => return malformed_json_response(&e),
     };
+
+    // Validate optional M12 scientific payload extensions (CSR graph, ESM-2, FNO grid).
+    if let Some(graph) = &infer_req.csr_graph {
+        if let Err(err) = super::nlp_science::validate_csr_graph(graph) {
+            return map_manager_error_to_http("Machine", "machine_worker_unavailable", err);
+        }
+        return HttpResponse::json(
+            200,
+            serde_json::json!({
+                "model": infer_req.model,
+                "modality": "csr_graph",
+                "num_nodes": graph.num_nodes,
+                "num_edges": graph.col_indices.len(),
+                "status": "validated",
+                "outputs": vec![0.0_f32; graph.num_nodes.min(16)],
+            })
+            .to_string(),
+        );
+    }
+    if let Some(seq) = &infer_req.protein_sequence {
+        let tokens = match super::nlp_science::validate_and_encode_protein_sequence(seq) {
+            Ok(t) => t,
+            Err(err) => {
+                return map_manager_error_to_http("Machine", "machine_worker_unavailable", err);
+            }
+        };
+        return HttpResponse::json(
+            200,
+            serde_json::json!({
+                "model": infer_req.model,
+                "modality": "esm2_protein",
+                "token_count": tokens.len(),
+                "status": "validated",
+                "outputs": vec![0.0_f32; tokens.len().min(16)],
+            })
+            .to_string(),
+        );
+    }
+    if let Some(grid) = &infer_req.pde_grid {
+        let total = match super::nlp_science::validate_pde_grid(grid) {
+            Ok(t) => t,
+            Err(err) => {
+                return map_manager_error_to_http("Machine", "machine_worker_unavailable", err);
+            }
+        };
+        return HttpResponse::json(
+            200,
+            serde_json::json!({
+                "model": infer_req.model,
+                "modality": "fno_pde_grid",
+                "element_count": total,
+                "status": "validated",
+                "outputs": vec![0.0_f32; total.min(16)],
+            })
+            .to_string(),
+        );
+    }
 
     match runtime.evaluate_machine_infer(&infer_req) {
         Ok(verdict) => {

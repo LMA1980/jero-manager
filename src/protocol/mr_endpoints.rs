@@ -48,6 +48,52 @@ pub const POLICY_MR_OPENAI_API_READ: &str = "mr:openai_api.read";
 /// Canonical policy ID granting read access to sanitized WireGuard peer connection configuration.
 pub const POLICY_MR_WIREGUARD_VPN_READ: &str = "mr:wireguard_vpn.read";
 
+/// Canonical policy ID granting access to generative audio, image, SVG, video, and 3D routes (`#169`).
+pub const POLICY_MR_MEDIA_GENERATE: &str = "mr:media.generate";
+
+/// Canonical policy ID granting read access to QoE scoring and preference reranking (`#173`).
+pub const POLICY_MR_QOE_READ: &str = "mr:qoe.read";
+
+/// Canonical policy ID granting access to media enhancement, restoration, and narration (`#173`).
+pub const POLICY_MR_QOE_ENHANCE: &str = "mr:qoe.enhance";
+
+/// Canonical policy ID granting access to parametric CAD synthesis and nesting (`#176`).
+pub const POLICY_MR_CAD_GENERATE: &str = "mr:cad.generate";
+
+/// Canonical policy ID granting access to CAD DFM verification and revision diffing (`#176`).
+pub const POLICY_MR_CAD_VERIFY: &str = "mr:cad.verify";
+
+/// Canonical policy ID granting access to media provenance verification (`#177`).
+pub const POLICY_MR_SECURITY_PROVENANCE: &str = "mr:security.provenance";
+
+/// Canonical policy ID granting access to robotics SE(3) action endpoints (`#179`).
+pub const POLICY_MR_ROBOTICS_ACT: &str = "mr:robotics.act";
+
+/// Canonical policy ID granting access to zero-PHI clinical/biosignal analysis routes (`#180`).
+pub const POLICY_MR_CLINICAL_ANALYZE: &str = "mr:clinical.analyze";
+
+/// Canonical policy ID granting access to geospatial multi-spectral tile analysis (`#180`).
+pub const POLICY_MR_GEOSPATIAL_ANALYZE: &str = "mr:geospatial.analyze";
+
+/// Canonical policy ID granting access to combinatorial/conformal optimization routes (`#180`).
+pub const POLICY_MR_OPTIMIZE_SOLVE: &str = "mr:optimize.solve";
+
+/// Authorizes an M12 route against `required_policies`, failing closed with HTTP `401` or `403`.
+///
+/// # Errors
+/// Returns a pre-formatted [`HttpResponse`] (`401` unauthenticated or `403` missing folio).
+#[allow(clippy::result_large_err)]
+pub(crate) fn authorize_m12_route(
+    req: &HttpRequest,
+    peer_ip: Option<IpAddr>,
+    mr_config: &ModelRunnerEndpointConfig,
+    required_policies: &[&str],
+) -> Result<SessionEvaluation, HttpResponse> {
+    mr_config
+        .auth
+        .authorize_request(req, peer_ip, required_policies)
+}
+
 /// Environment variable supplying shared proxy secret literal or secret file path.
 pub const ENV_PROXY_SECRET: &str = "JERO_MANAGER_PROXY_SECRET";
 

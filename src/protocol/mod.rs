@@ -6,12 +6,20 @@
 #![allow(clippy::doc_markdown)]
 
 pub mod audio;
+pub mod audio_gen;
+pub mod cad;
 pub mod claude;
 pub mod embeddings;
+pub mod media;
 pub mod mr_endpoints;
+pub mod nlp_science;
 pub mod openai;
+pub mod provenance;
+pub mod qoe;
 pub mod server;
+pub mod spatial_vision;
 pub mod types;
+pub mod verticals;
 pub mod vision;
 
 use crate::runtime::ControlPlaneRuntime;
@@ -38,8 +46,11 @@ pub use mr_endpoints::{
     ENV_WIREGUARD_STATUS_FILE, ENV_WIREGUARD_TUNNEL_CIDR, ModelRunnerAuthBundle,
     ModelRunnerAuthPolicy, ModelRunnerConnectionConfig, ModelRunnerConnectionResponse,
     ModelRunnerEndpointConfig, ModelRunnerStatusResponse, MtlsIntrospectionClient,
-    MtlsIntrospectionConfig, POLICY_MR_MODELS_READ, POLICY_MR_OPENAI_API_READ,
-    POLICY_MR_QUEUE_READ, POLICY_MR_UNREDACTED_READ, POLICY_MR_WIREGUARD_VPN_READ,
+    MtlsIntrospectionConfig, POLICY_MR_CAD_GENERATE, POLICY_MR_CAD_VERIFY,
+    POLICY_MR_CLINICAL_ANALYZE, POLICY_MR_GEOSPATIAL_ANALYZE, POLICY_MR_MEDIA_GENERATE,
+    POLICY_MR_MODELS_READ, POLICY_MR_OPENAI_API_READ, POLICY_MR_OPTIMIZE_SOLVE,
+    POLICY_MR_QOE_ENHANCE, POLICY_MR_QOE_READ, POLICY_MR_QUEUE_READ, POLICY_MR_ROBOTICS_ACT,
+    POLICY_MR_SECURITY_PROVENANCE, POLICY_MR_UNREDACTED_READ, POLICY_MR_WIREGUARD_VPN_READ,
     POLICY_SYSTEM_UNREDACTED_READ, RegisteredOperator, ResidentModelStatus, WireGuardPeerSummary,
     build_connection_response, build_connection_response_with_redaction, build_status_snapshot,
     build_status_snapshot_with_redaction, handle_mr_connection, handle_mr_status,

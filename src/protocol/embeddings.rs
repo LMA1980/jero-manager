@@ -68,6 +68,7 @@ pub fn format_embedding_vector(
 /// - [`ManagerError::Protocol`] (`400`) for empty model, empty input batch/string/token list.
 /// - [`ManagerError::PayloadTooLarge`] (`413`) if any string item exceeds [`MAX_INPUT_STRING_BYTES`].
 /// - [`ManagerError::UnprocessableEntity`] (`422`) for `dimensions == Some(0)` or excessive batch count.
+#[allow(clippy::too_many_lines)]
 pub fn validate_embedding_request(req: &OpenAiEmbeddingRequest) -> Result<(), ManagerError> {
     if req.model.trim().is_empty() {
         return Err(ManagerError::Protocol(
@@ -134,6 +135,54 @@ pub fn validate_embedding_request(req: &OpenAiEmbeddingRequest) -> Result<(), Ma
                         "embedding token sequence at index {idx} length {} exceeds limit",
                         seq.len()
                     )));
+                }
+            }
+        }
+        OpenAiEmbeddingInput::Multimodal(items) => {
+            if items.is_empty() {
+                return Err(ManagerError::Protocol(
+                    "multimodal embedding 'input' batch must not be empty".to_owned(),
+                ));
+            }
+            if items.len() > MAX_EMBEDDING_BATCH_ITEMS {
+                return Err(ManagerError::UnprocessableEntity(format!(
+                    "multimodal embedding batch size {} exceeds limit {MAX_EMBEDDING_BATCH_ITEMS}",
+                    items.len()
+                )));
+            }
+            for (idx, item) in items.iter().enumerate() {
+                match item {
+                    super::types::MultimodalEmbeddingItem::Text { text } => {
+                        validate_single_text_input(text, idx)?;
+                    }
+                    super::types::MultimodalEmbeddingItem::ImageUrl { image_url } => {
+                        let url = image_url
+                            .get("url")
+                            .and_then(serde_json::Value::as_str)
+                            .ok_or_else(|| {
+                                ManagerError::Protocol(format!(
+                                    "embedding image_url at index {idx} missing 'url' string"
+                                ))
+                            })?;
+                        let (mime, raw) = super::media::validate_no_ssrf_image_data_uri(url)?;
+                        let _ = super::vision::decode_bounded_image_bytes(&raw, &mime)?;
+                    }
+                    super::types::MultimodalEmbeddingItem::InputAudio { input_audio } => {
+                        let raw_b64 = input_audio
+                            .get("data")
+                            .and_then(serde_json::Value::as_str)
+                            .ok_or_else(|| {
+                                ManagerError::Protocol(format!(
+                                    "embedding input_audio at index {idx} missing 'data' base64 string"
+                                ))
+                            })?;
+                        let wav = BASE64_STANDARD.decode(raw_b64.trim()).map_err(|e| {
+                            ManagerError::Protocol(format!(
+                                "invalid base64 in input_audio at index {idx}: {e}"
+                            ))
+                        })?;
+                        let _ = super::audio::parse_wav_to_pcm_16khz(&wav)?;
+                    }
                 }
             }
         }
