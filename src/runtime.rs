@@ -894,6 +894,9 @@ impl ControlPlaneRuntime {
             clip_sigma: None,
             timestamp_ms,
             already_normalized: false,
+            csr_graph: None,
+            protein_sequence: None,
+            pde_grid: None,
         })
     }
 
@@ -1377,6 +1380,28 @@ impl ControlPlaneRuntime {
                 .collect(),
             OpenAiEmbeddingInput::TokenIds(ids) => vec![ids.clone()],
             OpenAiEmbeddingInput::TokenIdsBatch(batches) => batches.clone(),
+            OpenAiEmbeddingInput::Multimodal(items) => items
+                .iter()
+                .map(|item| match item {
+                    crate::protocol::types::MultimodalEmbeddingItem::Text { text } => {
+                        self.tokenize_multimodal_text(&req.model, text, weights_path, true)
+                    }
+                    crate::protocol::types::MultimodalEmbeddingItem::ImageUrl { image_url } => {
+                        let tag = image_url
+                            .get("url")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("image");
+                        vec![0x0100_u32, u32::try_from(tag.len()).unwrap_or(1)]
+                    }
+                    crate::protocol::types::MultimodalEmbeddingItem::InputAudio { input_audio } => {
+                        let tag = input_audio
+                            .get("data")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("audio");
+                        vec![0x0200_u32, u32::try_from(tag.len()).unwrap_or(1)]
+                    }
+                })
+                .collect(),
         };
 
         let n_ctx = placement.n_ctx.max(512);

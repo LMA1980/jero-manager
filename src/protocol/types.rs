@@ -65,13 +65,15 @@ impl HttpRequest {
     }
 }
 
-/// HTTP response body representation: buffered bytes or asynchronous SSE stream channel.
+/// HTTP response body representation: buffered bytes, SSE text stream, or binary chunked stream.
 #[derive(Debug)]
 pub enum HttpResponseBody {
-    /// Buffered byte payload (e.g. JSON response).
+    /// Buffered byte payload (e.g. JSON or binary image/audio response).
     Bytes(Vec<u8>),
-    /// Streaming SSE frames channel (receiver).
+    /// Streaming SSE text frames channel (receiver).
     Stream(tokio::sync::mpsc::Receiver<String>),
+    /// Streaming raw binary chunks channel (e.g. chunked PCM/WAV/FLAC audio).
+    BinaryStream(tokio::sync::mpsc::Receiver<Vec<u8>>),
 }
 
 /// Lightweight HTTP response frame.
@@ -132,6 +134,59 @@ impl HttpResponse {
                 ("Connection".to_owned(), "keep-alive".to_owned()),
             ],
             body: HttpResponseBody::Stream(rx),
+        }
+    }
+
+    /// Creates a raw binary response with an explicit `Content-Type` header.
+    #[must_use]
+    pub fn binary(status: u16, content_type: &str, bytes: Vec<u8>) -> Self {
+        Self {
+            status,
+            headers: vec![
+                ("Content-Type".to_owned(), content_type.to_owned()),
+                ("Content-Length".to_owned(), bytes.len().to_string()),
+                ("X-Content-Type-Options".to_owned(), "nosniff".to_owned()),
+            ],
+            body: HttpResponseBody::Bytes(bytes),
+        }
+    }
+
+    /// Creates a chunked binary streaming response (e.g. PCM/WAV/FLAC audio).
+    #[must_use]
+    pub fn binary_stream(
+        status: u16,
+        content_type: &str,
+        rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
+        extra_headers: Vec<(String, String)>,
+    ) -> Self {
+        let mut headers = vec![
+            ("Content-Type".to_owned(), content_type.to_owned()),
+            ("Cache-Control".to_owned(), "no-cache".to_owned()),
+            ("X-Content-Type-Options".to_owned(), "nosniff".to_owned()),
+        ];
+        headers.extend(extra_headers);
+        Self {
+            status,
+            headers,
+            body: HttpResponseBody::BinaryStream(rx),
+        }
+    }
+
+    /// Creates a sandboxed XSS-defended SVG response enforcing CSP sandbox and nosniff.
+    #[must_use]
+    pub fn svg_sandboxed(svg_body: String) -> Self {
+        Self {
+            status: 200,
+            headers: vec![
+                (
+                    "Content-Type".to_owned(),
+                    "image/svg+xml; charset=utf-8".to_owned(),
+                ),
+                ("Content-Length".to_owned(), svg_body.len().to_string()),
+                ("Content-Security-Policy".to_owned(), "sandbox".to_owned()),
+                ("X-Content-Type-Options".to_owned(), "nosniff".to_owned()),
+            ],
+            body: HttpResponseBody::Bytes(svg_body.into_bytes()),
         }
     }
 
@@ -862,6 +917,15 @@ pub struct MachineInferRequest {
     /// When `true`, skips z-score normalization under the registered `MachineFeatureSchema`.
     #[serde(default)]
     pub already_normalized: bool,
+    /// Optional sparse CSR graph input for GNN/Graphormer inference (`#166`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub csr_graph: Option<super::nlp_science::CsrGraphPayload>,
+    /// Optional ESM-2 amino-acid residue sequence (`#166`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protein_sequence: Option<String>,
+    /// Optional FNO PDE grid input tensor (`#166`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pde_grid: Option<super::nlp_science::PdeGridPayload>,
 }
 
 /// Response payload returned by `POST /v1/machine/infer` (`#44`, `#46`).
@@ -891,6 +955,27 @@ pub enum OpenAiEmbeddingEncodingFormat {
     Base64,
 }
 
+/// Typed cross-modal item accepted in `POST /v1/embeddings` (`#165`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum MultimodalEmbeddingItem {
+    /// Text item routed to text encoder.
+    Text {
+        /// UTF-8 input text.
+        text: String,
+    },
+    /// Data-URI image item routed to CLIP/SigLIP (remote URLs rejected).
+    ImageUrl {
+        /// Image URL wrapper (`url` must be `data:image/...;base64,...`).
+        image_url: serde_json::Value,
+    },
+    /// Base64 WAV audio item routed to CLAP.
+    InputAudio {
+        /// Audio input wrapper (`data` base64 WAV).
+        input_audio: serde_json::Value,
+    },
+}
+
 /// Supported OpenAI-compatible `input` variants for `POST /v1/embeddings`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -903,6 +988,8 @@ pub enum OpenAiEmbeddingInput {
     TokenIds(Vec<u32>),
     /// Batch of pre-tokenized token ID sequences.
     TokenIdsBatch(Vec<Vec<u32>>),
+    /// Cross-modal batch containing typed text, image_url (data URI), and input_audio items.
+    Multimodal(Vec<MultimodalEmbeddingItem>),
 }
 
 /// Request body for `POST /v1/embeddings`.

@@ -984,7 +984,9 @@ fn build_guardrail_test_runtime() -> Arc<ControlPlaneRuntime> {
 fn response_body_string(resp: jero_manager::protocol::HttpResponse) -> String {
     match resp.body {
         HttpResponseBody::Bytes(bytes) => String::from_utf8(bytes).expect("utf-8 response payload"),
-        HttpResponseBody::Stream(_) => panic!("expected buffered bytes response"),
+        HttpResponseBody::Stream(_) | HttpResponseBody::BinaryStream(_) => {
+            panic!("expected buffered bytes response")
+        }
     }
 }
 

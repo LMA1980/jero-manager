@@ -86,7 +86,9 @@ fn extract_json_bytes(resp: HttpResponse) -> (u16, String) {
     let status = resp.status;
     let body = match resp.body {
         HttpResponseBody::Bytes(bytes) => String::from_utf8(bytes).expect("utf8 json"),
-        HttpResponseBody::Stream(_) => panic!("unexpected streaming response"),
+        HttpResponseBody::Stream(_) | HttpResponseBody::BinaryStream(_) => {
+            panic!("unexpected streaming response")
+        }
     };
     (status, body)
 }

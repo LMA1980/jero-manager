@@ -4,6 +4,7 @@ pub mod cas;
 pub mod derived;
 pub mod filter;
 pub mod gc;
+pub mod pipeline;
 pub mod sha256;
 
 pub use cas::{
@@ -26,5 +27,10 @@ pub use filter::{
 pub use gc::{
     BlobUsageInfo, GcReport, HighWaterMarkWarning, MockProcMapsScanner, ProcessMappingInfo,
     ProcessMapsScanner, RealProcMapsScanner, StorageGarbageCollector,
+};
+pub use pipeline::{
+    MAX_SHARD_INDEX_JSON_BYTES, PipelineIngestionSummary, ShardedIngestionSummary,
+    StagingCleanupReport, cleanup_orphaned_staging_partials, ingest_pipeline_manifest,
+    ingest_sharded_safetensors_index, unpin_pipeline_manifest,
 };
 pub use sha256::{Sha256, hex_encode};

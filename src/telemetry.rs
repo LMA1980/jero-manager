@@ -231,6 +231,90 @@ impl K3ClusterTarget {
     }
 }
 
+/// Canonical generative media pipeline stages emitted as redacted OpenTelemetry spans (`#169`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaPipelineStage {
+    /// Text/image/audio conditioning encode stage.
+    Encode,
+    /// Iterative diffusion/flow denoising stage.
+    Denoise,
+    /// Latent/VAE/vocoder decode stage.
+    Decode,
+    /// Watermarking, sanitization, C2PA signing, or postprocessing stage.
+    Postprocess,
+}
+
+impl MediaPipelineStage {
+    /// Canonical OpenTelemetry span name for this generative stage.
+    #[must_use]
+    pub const fn span_name(self) -> &'static str {
+        match self {
+            Self::Encode => "jero.media.encode",
+            Self::Denoise => "jero.media.denoise",
+            Self::Decode => "jero.media.decode",
+            Self::Postprocess => "jero.media.postprocess",
+        }
+    }
+
+    /// Short stage label emitted in span attributes JSON.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Encode => "encode",
+            Self::Denoise => "denoise",
+            Self::Decode => "decode",
+            Self::Postprocess => "postprocess",
+        }
+    }
+}
+
+/// Builds a redacted [`OtelSpanEntry`] for a generative media stage.
+///
+/// Enforces zero prompt leakage: `prompt_preview` is omitted unconditionally unless
+/// `allow_unredacted` is `true` (corresponding to holding `mr:unredacted.read`), and even then
+/// secrets are scrubbed via [`scrub_mr_diagnostic_secrets`].
+#[must_use]
+pub fn build_media_stage_span(
+    trace: &TraceContext,
+    stage: MediaPipelineStage,
+    model_id: &str,
+    route: &str,
+    duration_ns: u64,
+    prompt_preview: Option<&str>,
+    allow_unredacted: bool,
+) -> OtelSpanEntry {
+    let start_ns = current_unix_nanos();
+    let end_ns = start_ns.saturating_add(i64::try_from(duration_ns).unwrap_or(0));
+    let mut attrs = serde_json::json!({
+        "stage": stage.label(),
+        "model_id": model_id,
+        "route": route,
+        "redacted": !allow_unredacted,
+    });
+    if allow_unredacted && let Some(preview) = prompt_preview {
+        let scrubbed = scrub_mr_diagnostic_secrets(preview);
+        let bounded: String = scrubbed.chars().take(128).collect();
+        attrs["prompt_preview"] = serde_json::Value::String(bounded);
+    }
+    let child_seed = TELEMETRY_SPAN_SEED.fetch_add(1, Ordering::Relaxed);
+    OtelSpanEntry {
+        trace_id: trace.trace_id_hex(),
+        span_id: format!("{child_seed:016x}"),
+        parent_span_id: Some(trace.span_id_hex()),
+        service_name: SERVICE_NAME_K3_MANAGER.to_owned(),
+        node_id: DEFAULT_TELEMETRY_NODE_ID.to_owned(),
+        span_name: stage.span_name().to_owned(),
+        span_kind: "INTERNAL".to_owned(),
+        start_time_unix_nano: start_ns,
+        end_time_unix_nano: end_ns,
+        duration_ns,
+        status_code: "OK".to_owned(),
+        status_message: None,
+        attributes_json: attrs.to_string(),
+    }
+}
+
 /// Canonical stages of an inference request lifecycle instrumented with [`OtelSpanEntry`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InferenceSpanStage {

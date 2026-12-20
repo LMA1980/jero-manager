@@ -34,6 +34,7 @@ undocumented_unsafe_blocks = "warn"
 [dependencies]
 jero-arch-mistral = { version = "0.1.0", git = "https://github.com/LMA1980/jero-arch-mistral.git", branch = "main", default-features = false }
 jero-arch-encoder = { version = "0.1.0", git = "https://github.com/LMA1980/jero-arch-encoder.git", branch = "main" }
+jero-arch-machine = { version = "0.1.0", git = "https://github.com/LMA1980/jero-arch-machine.git", branch = "main" }
 jero-arch-qwen = { version = "0.1.0", git = "https://github.com/LMA1980/jero-arch-qwen.git", branch = "main" }
 jero-arch-vision = { version = "0.1.0", git = "https://github.com/LMA1980/jero-arch-vision.git", branch = "main" }
 jero-arch-whisper = { version = "0.1.0", git = "https://github.com/LMA1980/jero-arch-whisper.git", branch = "main" }

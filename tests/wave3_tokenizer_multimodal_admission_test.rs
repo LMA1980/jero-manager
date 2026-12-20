@@ -82,7 +82,9 @@ fn read_bytes_response(resp: jero_manager::protocol::HttpResponse) -> (u16, Vec<
     let status = resp.status;
     let body = match resp.body {
         HttpResponseBody::Bytes(b) => b,
-        HttpResponseBody::Stream(_) => panic!("unexpected streaming body"),
+        HttpResponseBody::Stream(_) | HttpResponseBody::BinaryStream(_) => {
+            panic!("unexpected streaming body")
+        }
     };
     (status, body)
 }
@@ -377,7 +379,9 @@ async fn test_wave3_completions_and_qwen3_thinking_toggle_endpoints() {
     assert_eq!(stream_resp.status, 200);
     let mut rx = match stream_resp.body {
         HttpResponseBody::Stream(rx) => rx,
-        HttpResponseBody::Bytes(_) => panic!("expected SSE stream"),
+        HttpResponseBody::Bytes(_) | HttpResponseBody::BinaryStream(_) => {
+            panic!("expected SSE stream")
+        }
     };
     let mut frames = String::new();
     while let Some(frame) = rx.recv().await {

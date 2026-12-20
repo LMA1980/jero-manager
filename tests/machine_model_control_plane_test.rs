@@ -51,7 +51,8 @@ fn response_body_string(resp: jero_manager::protocol::HttpResponse) -> String {
         jero_manager::protocol::HttpResponseBody::Bytes(bytes) => {
             String::from_utf8(bytes).expect("utf-8 response body")
         }
-        jero_manager::protocol::HttpResponseBody::Stream(_) => {
+        jero_manager::protocol::HttpResponseBody::Stream(_)
+        | jero_manager::protocol::HttpResponseBody::BinaryStream(_) => {
             panic!("expected buffered bytes HTTP response")
         }
     }
@@ -164,6 +165,9 @@ async fn assert_machine_infer_fail_closed_http_codes(
         clip_sigma: None,
         timestamp_ms: None,
         already_normalized: false,
+        csr_graph: None,
+        protein_sequence: None,
+        pde_grid: None,
     };
     let wrong_cols_resp = handle_machine_infer(
         jero_manager::protocol::HttpRequest::new(
@@ -185,6 +189,9 @@ async fn assert_machine_infer_fail_closed_http_codes(
         clip_sigma: None,
         timestamp_ms: None,
         already_normalized: true,
+        csr_graph: None,
+        protein_sequence: None,
+        pde_grid: None,
     };
     let missing_resp = handle_machine_infer(
         jero_manager::protocol::HttpRequest::new(
@@ -240,6 +247,9 @@ async fn test_post_v1_machine_infer_and_flight_batch() {
         clip_sigma: Some(8.0),
         timestamp_ms: Some(1_000),
         already_normalized: false,
+        csr_graph: None,
+        protein_sequence: None,
+        pde_grid: None,
     };
     let http_resp = server
         .route_request(jero_manager::protocol::HttpRequest::new(
@@ -463,6 +473,9 @@ async fn test_machine_schema_manifest_and_http_flight_ingest() {
         clip_sigma: None,
         timestamp_ms: Some(5_000),
         already_normalized: false,
+        csr_graph: None,
+        protein_sequence: None,
+        pde_grid: None,
     };
     let resp = handle_machine_infer(
         jero_manager::protocol::HttpRequest::new(
@@ -515,6 +528,9 @@ async fn test_hysteresis_suppresses_single_tick_spike_and_prevents_llm_wakeup() 
                 clip_sigma: None,
                 timestamp_ms: Some(ts),
                 already_normalized: true,
+                csr_graph: None,
+                protein_sequence: None,
+                pde_grid: None,
             })
             .expect("infer succeeds");
         if let Some(evt) = infer.emitted_event {
@@ -573,6 +589,9 @@ async fn test_sustained_anomaly_emits_attributed_event_and_triggers_llm_reasonin
                 clip_sigma: None,
                 timestamp_ms: Some(ts),
                 already_normalized: false,
+                csr_graph: None,
+                protein_sequence: None,
+                pde_grid: None,
             })
             .expect("machine infer");
         if let Some(event) = resp.emitted_event {
@@ -757,6 +776,9 @@ async fn test_chained_pipeline_ttm_to_ft_transformer_to_llm() {
                 clip_sigma: None,
                 timestamp_ms: Some(10_100),
                 already_normalized: false,
+                csr_graph: None,
+                protein_sequence: None,
+                pde_grid: None,
             })
             .expect("serialize stage 2 request"),
         ))
@@ -830,6 +852,9 @@ async fn test_already_normalized_causal_attribution_avoids_double_zscore_normali
             clip_sigma: None,
             timestamp_ms: Some(10_000),
             already_normalized: true,
+            csr_graph: None,
+            protein_sequence: None,
+            pde_grid: None,
         })
         .expect("pre-normalized inference succeeds");
 
