@@ -351,6 +351,7 @@ pub struct ManagedWorker {
     last_heartbeat_latency: Option<Duration>,
     last_heartbeat_time: Option<Instant>,
     has_timed_out: bool,
+    domain_controller: Option<Arc<dyn IsolationDomainController>>,
 }
 
 impl ManagedWorker {
@@ -516,7 +517,19 @@ impl ManagedWorker {
             last_heartbeat_latency: None,
             last_heartbeat_time: None,
             has_timed_out: false,
+            domain_controller: None,
         }
+    }
+
+    /// Attaches an [`IsolationDomainController`] so [`Self::shutdown`] cleans up the worker's
+    /// delegated cgroup v2 leaf domain.
+    #[must_use]
+    pub fn with_domain_controller(
+        mut self,
+        controller: Arc<dyn IsolationDomainController>,
+    ) -> Self {
+        self.domain_controller = Some(controller);
+        self
     }
 
     /// Checks if the worker process is currently running and healthy.
@@ -745,6 +758,9 @@ impl ManagedWorker {
         }
         self.is_alive = false;
         let _ = fs::remove_file(&self.placement.socket_path);
+        if let Some(controller) = &self.domain_controller {
+            controller.remove_worker_domain(&self.placement.model_id)?;
+        }
         Ok(())
     }
 
@@ -1536,6 +1552,9 @@ impl WorkerSupervisor {
                     let _ = dead_child.kill();
                     let _ = dead_child.wait();
                     let _ = fs::remove_file(&placement.socket_path);
+                    let _ = self
+                        .domain_controller
+                        .remove_worker_domain(&placement.model_id);
                     return Err(e);
                 }
             };
@@ -1564,6 +1583,7 @@ impl WorkerSupervisor {
             last_heartbeat_latency: None,
             last_heartbeat_time: None,
             has_timed_out: false,
+            domain_controller: Some(Arc::clone(&self.domain_controller)),
         };
 
         self.workers.insert(model_id.clone(), worker);
@@ -1637,17 +1657,19 @@ impl WorkerSupervisor {
             .get_mut(model_id)
             .ok_or_else(|| ManagerError::ModelNotFound(model_id.to_owned()))?;
 
-        // 1. Cleanly ensure previous child process is reaped/terminated
+        // 1. Cleanly ensure previous child process is reaped/terminated and stale leaf removed
         if let Some(mut child) = worker.child.take() {
             let _ = child.kill();
             let _ = child.wait();
         }
         worker.is_alive = false;
         worker.stream = None;
+        let model_id_owned = worker.placement.model_id.clone();
 
-        validate_model_id(&worker.placement.model_id)?;
+        validate_model_id(&model_id_owned)?;
         self.capacity.validate_worker_placement(&worker.placement)?;
         let compute_mask = resolve_worker_compute_mask(&worker.placement)?;
+        let _ = self.domain_controller.remove_worker_domain(&model_id_owned);
 
         // 2. Spawn replacement worker and re-attach surviving arena via SCM_RIGHTS
         let (child, stream) = spawn_and_attach_process(
@@ -1663,7 +1685,7 @@ impl WorkerSupervisor {
         let placement_outcome =
             match self
                 .domain_controller
-                .place_worker(pid, &worker.placement.model_id, compute_mask)
+                .place_worker(pid, &model_id_owned, compute_mask)
             {
                 Ok(outcome) => outcome,
                 Err(e) => {
@@ -1671,6 +1693,7 @@ impl WorkerSupervisor {
                     let _ = dead_child.kill();
                     let _ = dead_child.wait();
                     let _ = fs::remove_file(&worker.placement.socket_path);
+                    let _ = self.domain_controller.remove_worker_domain(&model_id_owned);
                     return Err(e);
                 }
             };

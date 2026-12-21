@@ -5,10 +5,11 @@
 //! thread/process affinity (`sched_setaffinity`) per ADR-007, ADR-008, ADR-041,
 //! `specs/runtime/isolation.md`, and Issue #70.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use jero_core::K3Error;
@@ -435,6 +436,8 @@ pub struct MockCgroupFs {
     created_dirs: Mutex<HashSet<PathBuf>>,
     removed_dirs: Mutex<Vec<PathBuf>>,
     error_injections: Mutex<HashMap<PathBuf, io::ErrorKind>>,
+    strict_hierarchy: AtomicBool,
+    internal_procs: Mutex<HashSet<PathBuf>>,
 }
 
 #[allow(clippy::missing_panics_doc)]
@@ -448,7 +451,75 @@ impl MockCgroupFs {
             created_dirs: Mutex::new(HashSet::new()),
             removed_dirs: Mutex::new(Vec::new()),
             error_injections: Mutex::new(HashMap::new()),
+            strict_hierarchy: AtomicBool::new(false),
+            internal_procs: Mutex::new(HashSet::new()),
         }
+    }
+
+    /// Creates a [`MockCgroupFs`] enforcing Linux cgroup v2 controller inheritance,
+    /// no-internal-processes (`EBUSY`), and non-empty leaf removal semantics.
+    #[must_use]
+    pub fn new_strict() -> Self {
+        let fs = Self::new();
+        fs.strict_hierarchy.store(true, Ordering::Release);
+        fs
+    }
+
+    /// Enables or disables strict cgroup v2 hierarchy validation.
+    pub fn set_strict_hierarchy(&self, strict: bool) {
+        self.strict_hierarchy.store(strict, Ordering::Release);
+    }
+
+    /// Seeds `dir/cgroup.controllers` (and registers `dir` as existing).
+    pub fn set_controllers(&self, dir: impl Into<PathBuf>, controllers: &str) {
+        let dir_path = dir.into();
+        let mut dirs = self.created_dirs.lock().expect("lock dirs");
+        for ancestor in dir_path.ancestors() {
+            dirs.insert(ancestor.to_path_buf());
+        }
+        drop(dirs);
+        self.files.lock().expect("lock files").insert(
+            dir_path.join("cgroup.controllers"),
+            format!("{}\n", controllers.trim()).into_bytes(),
+        );
+    }
+
+    /// Seeds `dir/cgroup.subtree_control` (and registers `dir` as existing).
+    pub fn set_subtree_control(&self, dir: impl Into<PathBuf>, controllers: &str) {
+        let dir_path = dir.into();
+        let mut dirs = self.created_dirs.lock().expect("lock dirs");
+        for ancestor in dir_path.ancestors() {
+            dirs.insert(ancestor.to_path_buf());
+        }
+        drop(dirs);
+        let value = if controllers.trim().is_empty() {
+            String::new()
+        } else {
+            format!("{}\n", controllers.trim())
+        };
+        self.files
+            .lock()
+            .expect("lock files")
+            .insert(dir_path.join("cgroup.subtree_control"), value.into_bytes());
+    }
+
+    /// Marks whether `dir` currently holds live processes in `cgroup.procs`.
+    pub fn set_has_internal_procs(&self, dir: impl Into<PathBuf>, has_procs: bool) {
+        let mut procs = self.internal_procs.lock().expect("lock internal_procs");
+        if has_procs {
+            procs.insert(dir.into());
+        } else {
+            procs.remove(&dir.into());
+        }
+    }
+
+    /// Returns `true` if `dir` is currently tracked as holding live processes.
+    #[must_use]
+    pub fn has_internal_procs(&self, dir: impl AsRef<Path>) -> bool {
+        self.internal_procs
+            .lock()
+            .expect("lock internal_procs")
+            .contains(dir.as_ref())
     }
 
     /// Returns the sequence of removed directories in invocation order.
@@ -557,6 +628,15 @@ impl CgroupFs for MockCgroupFs {
 
     fn remove_dir(&self, path: &Path) -> io::Result<()> {
         self.check_error(path)?;
+        if self.strict_hierarchy.load(Ordering::Acquire)
+            && self
+                .internal_procs
+                .lock()
+                .expect("lock internal_procs")
+                .contains(path)
+        {
+            return Err(io::Error::from_raw_os_error(libc::EBUSY));
+        }
         let mut dirs = self.created_dirs.lock().expect("lock dirs");
         if !dirs.remove(path) {
             return Err(io::Error::new(
@@ -566,6 +646,10 @@ impl CgroupFs for MockCgroupFs {
         }
         drop(dirs);
 
+        self.internal_procs
+            .lock()
+            .expect("lock internal_procs")
+            .remove(path);
         self.files
             .lock()
             .expect("lock files")
@@ -579,6 +663,9 @@ impl CgroupFs for MockCgroupFs {
 
     fn write(&self, path: &Path, contents: &[u8]) -> io::Result<()> {
         self.check_error(path)?;
+        if self.strict_hierarchy.load(Ordering::Acquire) {
+            return self.write_strict(path, contents);
+        }
         self.files
             .lock()
             .expect("lock files")
@@ -607,6 +694,185 @@ impl CgroupFs for MockCgroupFs {
         self.files.lock().expect("lock files").contains_key(path)
             || self.created_dirs.lock().expect("lock dirs").contains(path)
     }
+}
+
+impl MockCgroupFs {
+    fn record_write(&self, path: &Path, contents: &[u8]) {
+        self.files
+            .lock()
+            .expect("lock files")
+            .insert(path.to_path_buf(), contents.to_vec());
+        self.write_history
+            .lock()
+            .expect("lock history")
+            .push((path.to_path_buf(), contents.to_vec()));
+    }
+
+    fn write_strict_subtree_control(
+        &self,
+        dir: &Path,
+        path: &Path,
+        contents: &[u8],
+        text: &str,
+    ) -> io::Result<()> {
+        if self
+            .internal_procs
+            .lock()
+            .expect("lock internal_procs")
+            .contains(dir)
+        {
+            return Err(io::Error::from_raw_os_error(libc::EBUSY));
+        }
+        let available = {
+            let files = self.files.lock().expect("lock files");
+            let ctrl_path = dir.join("cgroup.controllers");
+            let raw = files.get(&ctrl_path).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("missing '{}'", ctrl_path.display()),
+                )
+            })?;
+            parse_controller_tokens(raw)
+        };
+        let mut files = self.files.lock().expect("lock files");
+        let mut active = files
+            .get(path)
+            .map(|raw| parse_controller_tokens(raw))
+            .unwrap_or_default();
+        for token in text.split_whitespace() {
+            if let Some(ctrl) = token.strip_prefix('+') {
+                if !available.contains(ctrl) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!(
+                            "controller '{ctrl}' unavailable in '{}/cgroup.controllers'",
+                            dir.display()
+                        ),
+                    ));
+                }
+                active.insert(ctrl.to_owned());
+            } else if let Some(ctrl) = token.strip_prefix('-') {
+                active.remove(ctrl);
+            } else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid subtree_control token '{token}'"),
+                ));
+            }
+        }
+        let rendered = active.iter().cloned().collect::<Vec<_>>().join(" ");
+        let persisted = if rendered.is_empty() {
+            Vec::new()
+        } else {
+            format!("{rendered}\n").into_bytes()
+        };
+        files.insert(path.to_path_buf(), persisted);
+        drop(files);
+
+        // Propagate newly enabled subtree_control into existing child cgroup.controllers.
+        let children: Vec<PathBuf> = self
+            .created_dirs
+            .lock()
+            .expect("lock dirs")
+            .iter()
+            .filter(|d| d.parent() == Some(dir))
+            .cloned()
+            .collect();
+        let mut files = self.files.lock().expect("lock files");
+        for child in children {
+            let child_ctrl = if rendered.is_empty() {
+                Vec::new()
+            } else {
+                format!("{rendered}\n").into_bytes()
+            };
+            files.insert(child.join("cgroup.controllers"), child_ctrl);
+        }
+        drop(files);
+
+        self.write_history
+            .lock()
+            .expect("lock history")
+            .push((path.to_path_buf(), contents.to_vec()));
+        Ok(())
+    }
+
+    fn write_strict_controller_limit(
+        &self,
+        dir: &Path,
+        path: &Path,
+        file_name: &str,
+        contents: &[u8],
+    ) -> io::Result<()> {
+        let required = file_name.split('.').next().unwrap_or("");
+        let parent = dir.parent().unwrap_or_else(|| Path::new("/"));
+        let parent_sc_path = parent.join("cgroup.subtree_control");
+        let parent_active = self
+            .files
+            .lock()
+            .expect("lock files")
+            .get(&parent_sc_path)
+            .map(|raw| parse_controller_tokens(raw))
+            .unwrap_or_default();
+        if !parent_active.contains(required) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "controller '{required}' not enabled in '{}'",
+                    parent_sc_path.display()
+                ),
+            ));
+        }
+        self.record_write(path, contents);
+        Ok(())
+    }
+
+    fn write_strict(&self, path: &Path, contents: &[u8]) -> io::Result<()> {
+        let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let dir = path.parent().unwrap_or_else(|| Path::new("/"));
+        let text = std::str::from_utf8(contents)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+
+        match file_name {
+            "cgroup.subtree_control" => {
+                self.write_strict_subtree_control(dir, path, contents, text)
+            }
+            "cpuset.cpus" | "memory.max" | "pids.max" | "io.max" => {
+                self.write_strict_controller_limit(dir, path, file_name, contents)
+            }
+            "cgroup.procs" => {
+                let mut procs = self.internal_procs.lock().expect("lock internal_procs");
+                procs.insert(dir.to_path_buf());
+                if let Some(parent) = dir.parent() {
+                    procs.remove(parent);
+                }
+                drop(procs);
+                self.record_write(path, contents);
+                Ok(())
+            }
+            "cgroup.kill" => {
+                if text.trim() == "1" {
+                    self.internal_procs
+                        .lock()
+                        .expect("lock internal_procs")
+                        .remove(dir);
+                }
+                self.record_write(path, contents);
+                Ok(())
+            }
+            _ => {
+                self.record_write(path, contents);
+                Ok(())
+            }
+        }
+    }
+}
+
+fn parse_controller_tokens(raw: &[u8]) -> BTreeSet<String> {
+    std::str::from_utf8(raw)
+        .unwrap_or("")
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect()
 }
 
 // ============================================================================
@@ -805,6 +1071,60 @@ pub const CGROUP_V2_ROOT_PATH: &str = "/sys/fs/cgroup";
 /// Default procfs path for current process cgroup membership (`0::<rel>`).
 pub const PROC_SELF_CGROUP_PATH: &str = "/proc/self/cgroup";
 
+/// Required cgroup v2 controllers for Jero Runner domain isolation.
+pub const CGROUP_REQUIRED_CONTROLLERS: &[&str] = &["cpuset", "memory", "pids"];
+
+/// Optional cgroup v2 controllers enabled when present in `cgroup.controllers`.
+pub const CGROUP_OPTIONAL_CONTROLLERS: &[&str] = &["io"];
+
+/// Environment variable selecting cgroup v2 domain enforcement mode.
+pub const ENV_DOMAIN_ENFORCEMENT_MODE: &str = "JERO_DOMAIN_ENFORCEMENT_MODE";
+
+/// Controls whether [`CgroupV2DomainController`] fails closed or falls back to OS affinity
+/// when cgroup v2 placement fails.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum DomainEnforcementMode {
+    /// Fail closed on any cgroup v2 delegation, controller, limit, or migration error.
+    Strict,
+    /// Fall back to `sched_setaffinity` when cgroup v2 placement fails (for unprivileged tests).
+    #[default]
+    AllowAffinityFallback,
+}
+
+impl DomainEnforcementMode {
+    /// Parses [`DomainEnforcementMode`] from [`ENV_DOMAIN_ENFORCEMENT_MODE`], returning `default`
+    /// when unset or unrecognized.
+    #[must_use]
+    pub fn from_env_or(default: Self) -> Self {
+        match std::env::var(ENV_DOMAIN_ENFORCEMENT_MODE) {
+            Ok(raw) => Self::parse_str(&raw).unwrap_or(default),
+            Err(_) => default,
+        }
+    }
+
+    /// Parses a textual mode selector (`strict` vs `fallback` / `allow_affinity_fallback`).
+    #[must_use]
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "strict" | "1" | "true" | "yes" | "on" => Some(Self::Strict),
+            "fallback"
+            | "allow_affinity_fallback"
+            | "allow-affinity-fallback"
+            | "0"
+            | "false"
+            | "no"
+            | "off" => Some(Self::AllowAffinityFallback),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` when strict fail-closed enforcement is active.
+    #[must_use]
+    pub const fn is_strict(self) -> bool {
+        matches!(self, Self::Strict)
+    }
+}
+
 /// Controllers enabled on delegated parent cgroup subtrees (`cpuset`, `memory`, `pids`).
 pub const CGROUP_SUBTREE_CONTROLLERS: &str = "+cpuset +memory +pids\n";
 
@@ -896,7 +1216,7 @@ pub trait IsolationDomainController: Send + Sync + fmt::Debug {
 // CgroupV2DomainController Implementation
 // ============================================================================
 
-/// Cgroup v2 isolation domain controller with automatic OS affinity fallback.
+/// Cgroup v2 isolation domain controller with configurable strict enforcement or OS affinity fallback.
 #[derive(Debug, Clone)]
 pub struct CgroupV2DomainController {
     base_path: PathBuf,
@@ -905,12 +1225,18 @@ pub struct CgroupV2DomainController {
     include_spare_in_control: bool,
     engine_memory_max_bytes: u64,
     engine_pids_max: u64,
+    enforcement_mode: DomainEnforcementMode,
 }
 
 impl CgroupV2DomainController {
     /// Constructs a domain controller rooted at the process's delegated cgroup v2 subtree
     /// from `/proc/self/cgroup` (`0::/...`) when present, falling back to
     /// `/sys/fs/cgroup/jero-runner.slice` and `/sys/fs/cgroup/k3.slice`.
+    ///
+    /// Defaults to [`DomainEnforcementMode::AllowAffinityFallback`] for unprivileged
+    /// development and test environments; production daemons should call
+    /// [`Self::with_enforcement_mode`] with [`DomainEnforcementMode::Strict`] or
+    /// [`Self::default_slice_strict`].
     #[must_use]
     pub fn default_slice() -> Self {
         let proc_self = std::fs::read_to_string(PROC_SELF_CGROUP_PATH).ok();
@@ -921,7 +1247,15 @@ impl CgroupV2DomainController {
             include_spare_in_control: true,
             engine_memory_max_bytes: DEFAULT_ENGINE_MEMORY_MAX_BYTES,
             engine_pids_max: DEFAULT_ENGINE_PIDS_MAX,
+            enforcement_mode: DomainEnforcementMode::AllowAffinityFallback,
         }
+    }
+
+    /// Constructs a domain controller rooted at the delegated cgroup v2 subtree with
+    /// [`DomainEnforcementMode::Strict`] enabled (fail-closed on cgroup errors).
+    #[must_use]
+    pub fn default_slice_strict() -> Self {
+        Self::default_slice().with_enforcement_mode(DomainEnforcementMode::Strict)
     }
 
     /// Constructs a domain controller rooted at a custom cgroup base path.
@@ -934,6 +1268,7 @@ impl CgroupV2DomainController {
             include_spare_in_control: true,
             engine_memory_max_bytes: DEFAULT_ENGINE_MEMORY_MAX_BYTES,
             engine_pids_max: DEFAULT_ENGINE_PIDS_MAX,
+            enforcement_mode: DomainEnforcementMode::AllowAffinityFallback,
         }
     }
 
@@ -966,6 +1301,14 @@ impl CgroupV2DomainController {
         self
     }
 
+    /// Sets the cgroup v2 enforcement mode ([`DomainEnforcementMode::Strict`] or
+    /// [`DomainEnforcementMode::AllowAffinityFallback`]).
+    #[must_use]
+    pub const fn with_enforcement_mode(mut self, mode: DomainEnforcementMode) -> Self {
+        self.enforcement_mode = mode;
+        self
+    }
+
     /// Returns reference to cgroup base path.
     #[must_use]
     pub fn base_path(&self) -> &Path {
@@ -976,6 +1319,12 @@ impl CgroupV2DomainController {
     #[must_use]
     pub const fn include_spare_in_control(&self) -> bool {
         self.include_spare_in_control
+    }
+
+    /// Returns the active [`DomainEnforcementMode`].
+    #[must_use]
+    pub const fn enforcement_mode(&self) -> DomainEnforcementMode {
+        self.enforcement_mode
     }
 
     /// Places `jero-manager` into the `.../control` leaf domain with reserved control-plane cores.
@@ -1012,35 +1361,102 @@ impl CgroupV2DomainController {
         IsolationDomainController::remove_worker_domain(self, model_id)
     }
 
-    fn write_procs_or_threads(&self, leaf_dir: &Path, pid: u32) -> io::Result<()> {
+    fn write_cgroup_procs(&self, leaf_dir: &Path, pid: u32) -> io::Result<()> {
         let procs_file = leaf_dir.join("cgroup.procs");
         let content = format!("{pid}\n");
-        match self.fs.write(&procs_file, content.as_bytes()) {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                // If cgroup.procs write fails (e.g. threaded domain), try cgroup.threads
-                let threads_file = leaf_dir.join("cgroup.threads");
-                self.fs.write(&threads_file, content.as_bytes()).map_err(|thread_err| {
-                    eprintln!(
-                        "[jero-manager cgroupv2] failed to migrate pid {pid} via '{}' ({e}) and '{}' ({thread_err})",
-                        procs_file.display(),
-                        threads_file.display()
-                    );
-                    e
-                })
+        self.fs.write(&procs_file, content.as_bytes()).map_err(|e| {
+            let reason = format!(
+                "failed to migrate pid {pid} into domain via '{}': {e}",
+                procs_file.display()
+            );
+            eprintln!("[jero-manager cgroupv2] {reason}");
+            io::Error::new(e.kind(), reason)
+        })
+    }
+
+    fn resolve_subtree_control_payload(&self, dir: &Path) -> io::Result<Option<String>> {
+        let controllers_file = dir.join("cgroup.controllers");
+        let available_raw = match self.fs.read_to_string(&controllers_file) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                // Minimal test mocks may omit cgroup.controllers; preserve baseline write.
+                return Ok(Some(CGROUP_SUBTREE_CONTROLLERS.to_owned()));
             }
+            Err(e) => {
+                let reason = format!("failed to read '{}': {e}", controllers_file.display());
+                eprintln!("[jero-manager cgroupv2] {reason}");
+                return Err(io::Error::new(e.kind(), reason));
+            }
+        };
+
+        let available = parse_controller_tokens(available_raw.as_bytes());
+        let missing: Vec<&str> = CGROUP_REQUIRED_CONTROLLERS
+            .iter()
+            .copied()
+            .filter(|ctrl| !available.contains(*ctrl))
+            .collect();
+        if !missing.is_empty() {
+            let reason = format!(
+                "cgroup '{}' is missing required controller(s) [{}] in cgroup.controllers ('{}')",
+                dir.display(),
+                missing.join(", "),
+                available_raw.trim()
+            );
+            eprintln!("[jero-manager cgroupv2] {reason}");
+            return Err(io::Error::new(io::ErrorKind::Unsupported, reason));
+        }
+
+        let active = self
+            .fs
+            .read_to_string(&dir.join("cgroup.subtree_control"))
+            .map(|raw| parse_controller_tokens(raw.as_bytes()))
+            .unwrap_or_default();
+
+        let mut tokens = Vec::new();
+        for ctrl in CGROUP_REQUIRED_CONTROLLERS {
+            if !active.contains(*ctrl) {
+                tokens.push(format!("+{ctrl}"));
+            }
+        }
+        for ctrl in CGROUP_OPTIONAL_CONTROLLERS {
+            if available.contains(*ctrl) && !active.contains(*ctrl) {
+                tokens.push(format!("+{ctrl}"));
+            }
+        }
+
+        if tokens.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(format!("{}\n", tokens.join(" "))))
         }
     }
 
     fn enable_subtree_controllers(&self, dir: &Path) -> io::Result<()> {
+        let Some(payload) = self.resolve_subtree_control_payload(dir)? else {
+            return Ok(());
+        };
         let subtree_file = dir.join("cgroup.subtree_control");
         self.fs
-            .write(&subtree_file, CGROUP_SUBTREE_CONTROLLERS.as_bytes())
-            .inspect_err(|e| {
-                eprintln!(
-                    "[jero-manager cgroupv2] failed to enable controllers on '{}': {e}",
+            .write(&subtree_file, payload.as_bytes())
+            .map_err(|e| {
+                let is_ebusy = e.kind() == io::ErrorKind::ResourceBusy
+                    || e.raw_os_error() == Some(libc::EBUSY);
+                let detail = if is_ebusy {
+                    format!(
+                        "EBUSY (cgroup v2 no-internal-processes rule: evacuate processes from '{}' before enabling '{}')",
+                        dir.display(),
+                        payload.trim()
+                    )
+                } else {
+                    format!("{e}")
+                };
+                let reason = format!(
+                    "failed to enable controllers '{}' on '{}': {detail}",
+                    payload.trim(),
                     subtree_file.display()
                 );
+                eprintln!("[jero-manager cgroupv2] {reason}");
+                io::Error::new(e.kind(), reason)
             })
     }
 
@@ -1055,7 +1471,7 @@ impl CgroupV2DomainController {
         // Satisfy Linux cgroup v2 no-internal-processes rule: evacuate the manager PID into
         // `<base>/control` FIRST so `<base>/cgroup.procs` is empty before enabling controllers
         // on `<base>/cgroup.subtree_control`.
-        self.write_procs_or_threads(control_dir, pid)?;
+        self.write_cgroup_procs(control_dir, pid)?;
         self.enable_subtree_controllers(&self.base_path)?;
 
         let cpuset_file = control_dir.join("cpuset.cpus");
@@ -1072,8 +1488,8 @@ impl CgroupV2DomainController {
     ) -> io::Result<()> {
         self.fs.create_dir_all(engine_dir)?;
 
-        // Enable +cpuset +memory +pids on intermediate cgroup ancestors between base_path
-        // and engine_dir in strictly TOP-DOWN order per Linux cgroup v2 delegation rules.
+        // Enable required controllers (+ optional +io) on intermediate cgroup ancestors between
+        // base_path and engine_dir in strictly TOP-DOWN order per Linux cgroup v2 delegation rules.
         let mut ancestors = Vec::new();
         if let Some(parent) = engine_dir.parent() {
             let mut curr = parent;
@@ -1119,7 +1535,7 @@ impl CgroupV2DomainController {
                 .map_err(|e| io::Error::other(e.to_string()))?;
         }
 
-        self.write_procs_or_threads(engine_dir, worker_pid)
+        self.write_cgroup_procs(engine_dir, worker_pid)
     }
 }
 
@@ -1183,6 +1599,12 @@ impl IsolationDomainController for CgroupV2DomainController {
                 },
             }),
             Err(cgroup_err) => {
+                if self.enforcement_mode.is_strict() {
+                    return Err(ManagerError::WorkerSpawn(format!(
+                        "strict cgroup v2 control placement failed on '{}': {cgroup_err}",
+                        control_dir.display()
+                    )));
+                }
                 self.affinity_backend.set_affinity(pid, control_mask)?;
                 Ok(PlacementOutcome {
                     target_id: pid,
@@ -1240,6 +1662,12 @@ impl IsolationDomainController for CgroupV2DomainController {
                 },
             }),
             Err(cgroup_err) => {
+                if self.enforcement_mode.is_strict() {
+                    return Err(ManagerError::WorkerSpawn(format!(
+                        "strict cgroup v2 engine placement failed on '{}': {cgroup_err}",
+                        engine_dir.display()
+                    )));
+                }
                 self.affinity_backend
                     .set_affinity(worker_pid, compute_mask)?;
                 Ok(PlacementOutcome {

@@ -19,8 +19,9 @@ use jero_manager::capacity::{
     CgroupV2DomainController, ControlPlaneScheduler, DomainPlacementMode, MockCgroupFs,
     MockOsAffinityBackend, format_cpuset_list, parse_cpuset_list, resolve_worker_compute_mask,
 };
+use jero_manager::domain::{DomainEnforcementMode, IsolationDomainController};
 use jero_manager::error::ManagerError;
-use jero_manager::supervisor::{WorkerPlacement, WorkerSupervisor};
+use jero_manager::supervisor::{ManagedWorker, WorkerPlacement, WorkerSupervisor};
 
 #[test]
 fn test_cpuset_list_formatting_and_parsing_roundtrip() {
@@ -208,14 +209,14 @@ fn test_cgroup_v2_engine_worker_placement_happy_path() {
 }
 
 #[test]
-fn test_cgroup_v2_thread_migration_fallback_when_procs_fails() {
+fn test_cgroup_v2_procs_failure_not_masked_by_threads() {
     let fs = Arc::new(MockCgroupFs::new());
     let aff = Arc::new(MockOsAffinityBackend::new());
     let controller = CgroupV2DomainController::new("/sys/fs/cgroup/k3.slice")
         .with_fs(fs.clone())
-        .with_affinity_backend(aff.clone());
+        .with_affinity_backend(aff.clone())
+        .with_enforcement_mode(DomainEnforcementMode::AllowAffinityFallback);
 
-    // Inject error on cgroup.procs only (simulating cgroup v2 threaded domain)
     fs.inject_error(
         "/sys/fs/cgroup/k3.slice/engines/deepseek/cgroup.procs",
         io::ErrorKind::InvalidInput,
@@ -223,18 +224,30 @@ fn test_cgroup_v2_thread_migration_fallback_when_procs_fails() {
 
     let outcome = controller
         .place_worker(4300, "deepseek", 0x003F)
-        .expect("worker placement with thread fallback");
+        .expect("fallback mode applies OS affinity on cgroup.procs failure");
 
     assert_eq!(outcome.target_id, 4300);
-    assert!(outcome.mode.is_cgroup_v2());
-
-    // Verify cgroup.threads was successfully written instead
+    assert!(outcome.mode.is_os_affinity_fallback());
     assert_eq!(
-        fs.written_file("/sys/fs/cgroup/k3.slice/engines/deepseek/cgroup.threads")
-            .as_deref(),
-        Some("4300\n")
+        fs.written_file("/sys/fs/cgroup/k3.slice/engines/deepseek/cgroup.threads"),
+        None,
+        "cgroup.procs failure must never be masked by writing cgroup.threads"
     );
-    assert_eq!(aff.calls().len(), 0);
+    assert!(aff.has_called(4300, 0x003F));
+
+    let strict = CgroupV2DomainController::new("/sys/fs/cgroup/k3.slice")
+        .with_fs(fs.clone())
+        .with_affinity_backend(aff.clone())
+        .with_enforcement_mode(DomainEnforcementMode::Strict);
+    let err = strict
+        .place_worker(4301, "deepseek", 0x003F)
+        .expect_err("strict mode must fail closed on cgroup.procs failure");
+    assert!(err.to_string().contains("cgroup.procs"));
+    assert_eq!(
+        fs.written_file("/sys/fs/cgroup/k3.slice/engines/deepseek/cgroup.threads"),
+        None
+    );
+    assert!(!aff.has_called(4301, 0x003F));
 }
 
 #[test]
@@ -947,4 +960,271 @@ fn test_supervisor_spawn_worker_with_mock_domain_controller() {
     let _ = std::fs::remove_file(&sock_path);
     let _ = std::fs::remove_file(&weights_fallback);
     let _ = std::fs::remove_file(&sock_fallback);
+}
+
+#[test]
+fn test_strict_hierarchy_enables_io_when_present_and_omits_when_absent() {
+    // 1. With io present in cgroup.controllers
+    let fs_io = Arc::new(MockCgroupFs::new_strict());
+    let base_io = "/sys/fs/cgroup/jero-runner.slice/jero-manager.service";
+    fs_io.set_controllers(base_io, "cpu cpuset io memory pids");
+    let ctrl_io = CgroupV2DomainController::new(base_io)
+        .with_fs(fs_io.clone())
+        .with_affinity_backend(Arc::new(MockOsAffinityBackend::new()))
+        .with_enforcement_mode(DomainEnforcementMode::Strict)
+        .with_engine_limits(4 * 1024 * 1024 * 1024, 96);
+
+    let outcome = ctrl_io
+        .place_worker(6001, "io-model", 0x003F)
+        .expect("strict placement with io controller");
+    assert!(outcome.mode.is_cgroup_v2());
+    assert_eq!(
+        fs_io
+            .written_file(format!("{base_io}/cgroup.subtree_control"))
+            .as_deref(),
+        Some("cpuset io memory pids\n")
+    );
+    assert_eq!(
+        fs_io
+            .written_file(format!("{base_io}/engines/cgroup.subtree_control"))
+            .as_deref(),
+        Some("cpuset io memory pids\n")
+    );
+    assert_eq!(
+        fs_io
+            .written_file(format!("{base_io}/engines/io-model/memory.max"))
+            .as_deref(),
+        Some("4294967296\n")
+    );
+    assert_eq!(
+        fs_io
+            .written_file(format!("{base_io}/engines/io-model/pids.max"))
+            .as_deref(),
+        Some("96\n")
+    );
+
+    // Leaf cleanup requires cgroup.kill before rmdir in strict mode
+    ctrl_io
+        .remove_worker_domain("io-model")
+        .expect("kill + rmdir leaf domain");
+    assert!(!fs_io.is_dir_created(format!("{base_io}/engines/io-model")));
+
+    // 2. Without io in cgroup.controllers
+    let fs_no_io = Arc::new(MockCgroupFs::new_strict());
+    let base_no_io = "/sys/fs/cgroup/jero-runner.slice/jero-manager.service";
+    fs_no_io.set_controllers(base_no_io, "cpu cpuset memory pids");
+    let ctrl_no_io = CgroupV2DomainController::new(base_no_io)
+        .with_fs(fs_no_io.clone())
+        .with_affinity_backend(Arc::new(MockOsAffinityBackend::new()))
+        .with_enforcement_mode(DomainEnforcementMode::Strict);
+
+    let outcome = ctrl_no_io
+        .place_worker(6002, "no-io-model", 0x003F)
+        .expect("strict placement without io controller");
+    assert!(outcome.mode.is_cgroup_v2());
+    assert_eq!(
+        fs_no_io
+            .written_file(format!("{base_no_io}/cgroup.subtree_control"))
+            .as_deref(),
+        Some("cpuset memory pids\n")
+    );
+}
+
+#[test]
+fn test_strict_hierarchy_rejects_missing_required_controller_and_ebusy() {
+    let base = "/sys/fs/cgroup/jero-runner.slice/jero-manager.service";
+
+    // 1. Missing required cpuset controller
+    let fs_missing = Arc::new(MockCgroupFs::new_strict());
+    fs_missing.set_controllers(base, "cpu memory pids");
+    let aff = Arc::new(MockOsAffinityBackend::new());
+    let ctrl_missing = CgroupV2DomainController::new(base)
+        .with_fs(fs_missing)
+        .with_affinity_backend(aff.clone())
+        .with_enforcement_mode(DomainEnforcementMode::Strict);
+    let err = ctrl_missing
+        .place_worker(7001, "missing-cpuset", 0x003F)
+        .expect_err("must reject missing cpuset");
+    assert!(err.to_string().contains("cpuset"), "err was: {err}");
+    assert_eq!(aff.calls(), Vec::<(u32, u64)>::new());
+
+    // 2. EBUSY internal-process rule when interior cgroup still holds processes
+    let fs_busy = Arc::new(MockCgroupFs::new_strict());
+    fs_busy.set_controllers(base, "cpu cpuset io memory pids");
+    fs_busy.set_has_internal_procs(base, true);
+    let ctrl_busy = CgroupV2DomainController::new(base)
+        .with_fs(fs_busy.clone())
+        .with_affinity_backend(aff.clone())
+        .with_enforcement_mode(DomainEnforcementMode::Strict);
+    let err_busy = ctrl_busy
+        .place_worker(7002, "busy-worker", 0x003F)
+        .expect_err("must fail closed on EBUSY");
+    assert!(
+        err_busy.to_string().contains("EBUSY"),
+        "err was: {err_busy}"
+    );
+    assert!(
+        err_busy.to_string().contains("no-internal-processes"),
+        "err was: {err_busy}"
+    );
+    assert_eq!(aff.calls(), Vec::<(u32, u64)>::new());
+
+    // 3. Evacuating control PID first clears internal_procs and succeeds
+    let cap = ControlPlaneCapacityConfig::default()
+        .resolve_default()
+        .expect("default capacity");
+    let ctrl_outcome = ctrl_busy
+        .place_control_plane(7003, &cap)
+        .expect("control plane evacuates before enabling subtree_control");
+    assert!(ctrl_outcome.mode.is_cgroup_v2());
+    assert!(!fs_busy.has_internal_procs(base));
+    assert!(fs_busy.has_internal_procs(format!("{base}/control")));
+
+    // 4. Subsequent worker placement succeeds and skips redundant base subtree_control writes
+    let worker_outcome = ctrl_busy
+        .place_worker(7004, "after-evac", 0x003F)
+        .expect("worker placement succeeds after evacuation");
+    assert!(worker_outcome.mode.is_cgroup_v2());
+    let base_sc_writes = fs_busy
+        .written_paths()
+        .into_iter()
+        .filter(|p| p == &PathBuf::from(format!("{base}/cgroup.subtree_control")))
+        .count();
+    assert_eq!(
+        base_sc_writes, 1,
+        "already-enabled controllers must be skipped"
+    );
+}
+
+#[test]
+fn test_domain_enforcement_mode_parse() {
+    assert_eq!(
+        DomainEnforcementMode::parse_str("strict"),
+        Some(DomainEnforcementMode::Strict)
+    );
+    assert_eq!(
+        DomainEnforcementMode::parse_str("fallback"),
+        Some(DomainEnforcementMode::AllowAffinityFallback)
+    );
+    assert_eq!(
+        DomainEnforcementMode::parse_str("allow_affinity_fallback"),
+        Some(DomainEnforcementMode::AllowAffinityFallback)
+    );
+    assert_eq!(DomainEnforcementMode::parse_str("unknown"), None);
+}
+
+#[test]
+fn test_managed_worker_shutdown_removes_worker_domain() {
+    let fs = Arc::new(MockCgroupFs::new_strict());
+    let base = "/mock/strict";
+    fs.set_controllers(base, "cpu cpuset io memory pids");
+    let controller = Arc::new(
+        CgroupV2DomainController::new(base)
+            .with_fs(fs.clone())
+            .with_affinity_backend(Arc::new(MockOsAffinityBackend::new()))
+            .with_enforcement_mode(DomainEnforcementMode::Strict),
+    );
+    controller
+        .place_worker(8001, "shutdown-leaf", 0x003F)
+        .expect("place worker");
+    let leaf = PathBuf::from(format!("{base}/engines/shutdown-leaf"));
+    assert!(fs.is_dir_created(&leaf));
+    assert!(fs.has_internal_procs(&leaf));
+
+    let (stream, _peer) = std::os::unix::net::UnixStream::pair().expect("unix pair");
+    let weights_path = create_dummy_gguf_weights("mock_shutdown_leaf");
+    let sock_path = unique_socket_path("sdleaf");
+    let arena = SharedMemoryArena::create("sd_leaf_arena", 65536).expect("arena");
+    let placement = WorkerPlacement::new("shutdown-leaf", &weights_path, &sock_path, "x100");
+    let mut worker = ManagedWorker::create_test_worker(placement, stream, arena, 200, 65536, 64, 4)
+        .with_domain_controller(controller);
+
+    worker.shutdown(false).expect("worker shutdown cleans leaf");
+    assert!(!fs.is_dir_created(&leaf));
+    assert_eq!(fs.removed_dirs(), vec![leaf]);
+
+    let _ = std::fs::remove_file(&weights_path);
+    let _ = std::fs::remove_file(&sock_path);
+}
+
+#[test]
+fn test_supervisor_recover_worker_removes_stale_worker_domain() {
+    #[derive(Debug)]
+    struct RecordingController {
+        removed: std::sync::Mutex<Vec<String>>,
+        placed: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl IsolationDomainController for RecordingController {
+        fn place_control_plane(
+            &self,
+            target_pid: u32,
+            _capacity: &jero_core::affinity::ResolvedControlCapacity,
+        ) -> Result<jero_manager::domain::PlacementOutcome, ManagerError> {
+            Ok(jero_manager::domain::PlacementOutcome {
+                target_id: target_pid,
+                mode: DomainPlacementMode::CgroupV2 {
+                    cgroup_path: PathBuf::from("/mock/control"),
+                    cpuset: "5-7".to_owned(),
+                },
+            })
+        }
+
+        fn place_worker(
+            &self,
+            worker_pid: u32,
+            model_id: &str,
+            _compute_mask: u64,
+        ) -> Result<jero_manager::domain::PlacementOutcome, ManagerError> {
+            self.placed.lock().expect("lock").push(model_id.to_owned());
+            Ok(jero_manager::domain::PlacementOutcome {
+                target_id: worker_pid,
+                mode: DomainPlacementMode::CgroupV2 {
+                    cgroup_path: PathBuf::from(format!("/mock/engines/{model_id}")),
+                    cpuset: "0-5".to_owned(),
+                },
+            })
+        }
+
+        fn remove_worker_domain(&self, model_id: &str) -> Result<(), ManagerError> {
+            self.removed.lock().expect("lock").push(model_id.to_owned());
+            Ok(())
+        }
+    }
+
+    let recorder = Arc::new(RecordingController {
+        removed: std::sync::Mutex::new(Vec::new()),
+        placed: std::sync::Mutex::new(Vec::new()),
+    });
+    let weights_path = create_dummy_gguf_weights("mock_recover_leaf");
+    let sock_path = unique_socket_path("rcleaf");
+    let arena = SharedMemoryArena::create("rc_leaf_arena", 65536).expect("arena");
+    let placement = WorkerPlacement::new("recover-leaf", &weights_path, &sock_path, "x100")
+        .with_affinity("0-5");
+
+    let mut supervisor = WorkerSupervisor::new().with_domain_controller(recorder.clone());
+    supervisor
+        .spawn_worker(placement, arena, 201, 65536, 64, 4)
+        .expect("spawn worker");
+    assert_eq!(
+        recorder.placed.lock().expect("lock").clone(),
+        vec!["recover-leaf"]
+    );
+    assert!(recorder.removed.lock().expect("lock").is_empty());
+
+    supervisor
+        .recover_worker("recover-leaf")
+        .expect("recover worker removes stale domain before re-placing");
+    assert_eq!(
+        recorder.removed.lock().expect("lock").clone(),
+        vec!["recover-leaf"]
+    );
+    assert_eq!(
+        recorder.placed.lock().expect("lock").clone(),
+        vec!["recover-leaf", "recover-leaf"]
+    );
+
+    supervisor.shutdown_all();
+    let _ = std::fs::remove_file(&weights_path);
+    let _ = std::fs::remove_file(&sock_path);
 }
