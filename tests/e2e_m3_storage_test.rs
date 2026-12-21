@@ -150,7 +150,8 @@ fn compute_sha256(data: &[u8]) -> String {
 
 /// In-memory DuckDB CAS catalog fixture initializing M3 tables
 fn init_test_catalog() -> Connection {
-    let conn = Connection::open_in_memory().expect("failed to open in-memory DuckDB");
+    let cfg = jero_manager::persistence::open_duckdb_config().expect("duckdb config");
+    let conn = Connection::open_in_memory_with_flags(cfg).expect("failed to open in-memory DuckDB");
     conn.execute_batch(
         r#"
         CREATE TABLE model_blobs (

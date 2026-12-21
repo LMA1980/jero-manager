@@ -297,7 +297,10 @@ impl MediaJobStore {
     /// # Errors
     /// Returns [`ManagerError::Protocol`] if DuckDB initialization fails.
     pub fn open_in_memory() -> Result<Self, ManagerError> {
-        let conn = Connection::open_in_memory()
+        let cfg = crate::persistence::open_duckdb_config().map_err(|e| {
+            ManagerError::Protocol(format!("failed to config media job duckdb: {e}"))
+        })?;
+        let conn = Connection::open_in_memory_with_flags(cfg)
             .map_err(|e| ManagerError::Protocol(format!("failed to open media job duckdb: {e}")))?;
         Self::init_schema(&conn)?;
         Ok(Self {

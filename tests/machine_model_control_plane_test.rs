@@ -312,7 +312,8 @@ async fn test_post_v1_machine_infer_and_flight_batch() {
 }
 
 fn create_legacy_duckdb_without_machine_schema(db_path: &Path) {
-    let raw_conn = Connection::open(db_path).expect("open legacy duckdb");
+    let cfg = jero_manager::persistence::open_duckdb_config().expect("duckdb config");
+    let raw_conn = Connection::open_with_flags(db_path, cfg).expect("open legacy duckdb");
     raw_conn
         .execute_batch(
             "CREATE TABLE model_blobs (

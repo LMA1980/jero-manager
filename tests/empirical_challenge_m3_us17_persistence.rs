@@ -168,7 +168,8 @@ fn test_empirical_sqlite_wal_mode_and_cold_boot_reboot_restoration() {
             db_path.exists(),
             "DuckDB persistence file must exist on disk"
         );
-        let raw_conn = Connection::open(&db_path).expect("open raw conn");
+        let cfg = jero_manager::persistence::open_duckdb_config().expect("duckdb config");
+        let raw_conn = Connection::open_with_flags(&db_path, cfg).expect("open raw conn");
         let ping: i64 = raw_conn
             .query_row("SELECT 1;", [], |r| r.get(0))
             .expect("ping raw duckdb connection");
@@ -277,7 +278,8 @@ fn test_empirical_sqlite_wal_mode_and_cold_boot_reboot_restoration() {
     // Verify DuckDB database persisted natively on disk across process boundary
     {
         assert!(db_path.exists(), "DuckDB file must persist across reboots");
-        let check_conn = Connection::open(&db_path).expect("open check conn");
+        let cfg = jero_manager::persistence::open_duckdb_config().expect("duckdb config");
+        let check_conn = Connection::open_with_flags(&db_path, cfg).expect("open check conn");
         let raw_tenant_count: i64 = check_conn
             .query_row("SELECT count(*) FROM tenants;", [], |r| r.get(0))
             .expect("query raw tenant count");
