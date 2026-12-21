@@ -50,7 +50,13 @@ fn unique_socket_path(prefix: &str) -> std::path::PathBuf {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    std::env::temp_dir().join(format!("{prefix}_{pid}_{seq}.sock"))
+    let candidate = std::env::temp_dir().join(format!("{prefix}_{pid}_{seq}.sock"));
+    if candidate.as_os_str().len() < 100 {
+        candidate
+    } else {
+        let short_seq = seq % 1_000_000_000;
+        std::path::PathBuf::from(format!("/tmp/jm_u6_{pid}_{short_seq}.sock"))
+    }
 }
 
 fn create_dummy_weights(name: &str) -> std::path::PathBuf {

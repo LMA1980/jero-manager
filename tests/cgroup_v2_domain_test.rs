@@ -828,7 +828,12 @@ static TEST_SOCK_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 fn unique_socket_path(name: &str) -> PathBuf {
     let pid = std::process::id();
     let seq = TEST_SOCK_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    std::env::temp_dir().join(format!("{name}_{pid}_{seq}.sock"))
+    let candidate = std::env::temp_dir().join(format!("{name}_{pid}_{seq}.sock"));
+    if candidate.as_os_str().len() < 100 {
+        candidate
+    } else {
+        PathBuf::from(format!("/tmp/jm_cg_{pid}_{seq}.sock"))
+    }
 }
 
 #[test]

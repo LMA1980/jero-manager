@@ -31,7 +31,12 @@ static TEST_COUNTER: AtomicU64 = AtomicU64::new(100);
 fn unique_socket_path(prefix: &str) -> std::path::PathBuf {
     let pid = std::process::id();
     let seq = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-    std::env::temp_dir().join(format!("{prefix}_{pid}_{seq}.sock"))
+    let candidate = std::env::temp_dir().join(format!("{prefix}_{pid}_{seq}.sock"));
+    if candidate.as_os_str().len() < 100 {
+        candidate
+    } else {
+        std::path::PathBuf::from(format!("/tmp/jm_s1z_{pid}_{seq}.sock"))
+    }
 }
 
 fn create_dummy_weights(name: &str) -> std::path::PathBuf {
