@@ -106,11 +106,12 @@ pub use dispatch::{
     wrap_input_tokens_as_arrow, wrap_logits_as_float32_array,
 };
 pub use domain::{
-    CANONICAL_SLICE_CGROUP_PATH, CgroupFs, CgroupV2DomainController, DomainPlacementMode,
-    IsolationDomainController, LEGACY_SLICE_CGROUP_PATH, MockCgroupFs, MockOsAffinityBackend,
-    OsAffinityBackend, PlacementOutcome, RealCgroupFs, RealOsAffinityBackend, format_cpuset_list,
-    parse_cpuset_list, resolve_worker_compute_mask, validate_model_id,
-    validate_tuning_profile_dory_overrides,
+    CANONICAL_SLICE_CGROUP_PATH, CGROUP_OPTIONAL_CONTROLLERS, CGROUP_REQUIRED_CONTROLLERS,
+    CgroupFs, CgroupV2DomainController, DomainEnforcementMode, DomainPlacementMode,
+    ENV_DOMAIN_ENFORCEMENT_MODE, IsolationDomainController, LEGACY_SLICE_CGROUP_PATH, MockCgroupFs,
+    MockOsAffinityBackend, OsAffinityBackend, PlacementOutcome, RealCgroupFs,
+    RealOsAffinityBackend, format_cpuset_list, parse_cpuset_list, resolve_worker_compute_mask,
+    validate_model_id, validate_tuning_profile_dory_overrides,
 };
 pub use error::ManagerError;
 pub use health::{

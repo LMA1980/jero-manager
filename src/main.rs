@@ -10,7 +10,7 @@ use std::sync::Arc;
 use tokio::net::TcpListener;
 
 use jero_core::affinity::{ControlPlaneCapacityConfig, ResolvedControlCapacity};
-use jero_manager::domain::CgroupV2DomainController;
+use jero_manager::domain::{CgroupV2DomainController, DomainEnforcementMode};
 use jero_manager::protocol::{
     ENV_MANAGER_TLS_CA, ENV_MANAGER_TLS_CERT, ENV_MANAGER_TLS_KEY, ENV_MTLS_CA, ENV_MTLS_CERT,
     ENV_MTLS_KEY, ModelRunnerEndpointConfig, MtlsListenerConfig, ProtocolServer,
@@ -188,10 +188,20 @@ async fn accept_mtls_or_pending(
 fn place_control_plane_domain(
     controller: &CgroupV2DomainController,
     capacity: &ResolvedControlCapacity,
-) {
+) -> Result<(), jero_manager::error::ManagerError> {
     match controller.place_control_plane(0, capacity) {
-        Ok(outcome) => eprintln!("jero-manager control domain placement: {:?}", outcome.mode),
-        Err(err) => eprintln!("jero-manager control domain placement warning: {err}"),
+        Ok(outcome) => {
+            eprintln!("jero-manager control domain placement: {:?}", outcome.mode);
+            Ok(())
+        }
+        Err(err) if controller.enforcement_mode().is_strict() => {
+            eprintln!("jero-manager strict control domain placement failed: {err}");
+            Err(err)
+        }
+        Err(err) => {
+            eprintln!("jero-manager control domain placement warning: {err}");
+            Ok(())
+        }
     }
 }
 
@@ -201,8 +211,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Initialize control plane capacity and runtime
     let capacity = ControlPlaneCapacityConfig::default().resolve_default()?;
-    let domain_controller = CgroupV2DomainController::default_slice();
-    place_control_plane_domain(&domain_controller, &capacity);
+    let enforcement_mode = DomainEnforcementMode::from_env_or(DomainEnforcementMode::Strict);
+    let domain_controller =
+        CgroupV2DomainController::default_slice().with_enforcement_mode(enforcement_mode);
+    place_control_plane_domain(&domain_controller, &capacity)?;
 
     let runtime = Arc::new(ControlPlaneRuntime::new(capacity)?);
 

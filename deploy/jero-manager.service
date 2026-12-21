@@ -8,7 +8,8 @@ Wants=network-online.target
 [Service]
 Type=simple
 Slice=jero-runner.slice
-Delegate=yes
+Delegate=cpu cpuset io memory pids
+DelegateSubgroup=control
 User=jero-runner
 Group=jero-runner
 WorkingDirectory=/var/lib/jero-runner
@@ -18,6 +19,7 @@ RuntimeDirectoryPreserve=yes
 EnvironmentFile=-/etc/jero-runner/endpoints.env
 Environment=JERO_STORE_ROOT=/var/lib/jero-runner
 Environment=JERO_KV_SOCKET=/run/jero-runner/kv.sock
+Environment=JERO_DOMAIN_ENFORCEMENT_MODE=strict
 ExecStart=/usr/local/bin/jero-manager
 Restart=always
 RestartSec=5
@@ -33,6 +35,7 @@ PrivateDevices=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
 ProtectKernelLogs=yes
+ProtectControlGroups=no
 ProtectHostname=yes
 ProtectClock=yes
 RestrictNamespaces=yes
