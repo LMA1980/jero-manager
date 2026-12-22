@@ -13,7 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub use duckdb::OptionalExt;
 pub use duckdb::OptionalExt as OptionalExtension;
-use duckdb::{Connection, params};
+use duckdb::{Config, Connection, params};
 use serde::{Deserialize, Serialize};
 
 use jero_core::profile::TuningProfile;
@@ -391,13 +391,22 @@ pub struct DuckDbPersistenceStore {
 /// Backward compatibility type alias for existing test suites and imports.
 pub type SqlitePersistenceStore = DuckDbPersistenceStore;
 
+/// Builds a [`duckdb::Config`] with explicit `max_memory` and `threads` bounds so
+/// `DuckDB` does not probe `/sys/fs/cgroup/.../memory.max` inside Landlock sandboxes.
+///
+/// # Errors
+/// Returns [`duckdb::Error`] if `DuckDB` rejects the configuration flags.
+pub fn open_duckdb_config() -> Result<Config, duckdb::Error> {
+    Config::default().max_memory("512MB")?.threads(2)
+}
+
 impl DuckDbPersistenceStore {
     /// Opens an in-memory `DuckDB` database, initializing schema and foreign keys.
     ///
     /// # Errors
     /// Returns [`PersistenceError::DuckDb`] on initialization failure.
     pub fn open_in_memory() -> Result<Self, PersistenceError> {
-        let conn = Connection::open_in_memory()?;
+        let conn = Connection::open_in_memory_with_flags(open_duckdb_config()?)?;
         let store = Self {
             conn: Arc::new(Mutex::new(conn)),
         };
@@ -410,7 +419,7 @@ impl DuckDbPersistenceStore {
     /// # Errors
     /// Returns [`PersistenceError::DuckDb`] on failure to open or migrate.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, PersistenceError> {
-        let conn = Connection::open(path)?;
+        let conn = Connection::open_with_flags(path, open_duckdb_config()?)?;
         let store = Self {
             conn: Arc::new(Mutex::new(conn)),
         };

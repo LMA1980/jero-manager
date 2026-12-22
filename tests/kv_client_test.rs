@@ -18,6 +18,16 @@ use jero_kv_cache::server::{KvServer, ServerConfig};
 use jero_manager::client::KvClient;
 use jero_manager::error::ManagerError;
 
+fn short_socket_path(name: &str, short_tag: &str) -> std::path::PathBuf {
+    let candidate = std::env::temp_dir().join(name);
+    if candidate.as_os_str().len() < 100 {
+        candidate
+    } else {
+        let pid = std::process::id();
+        std::path::PathBuf::from(format!("/tmp/jm_kvc_{short_tag}_{pid}.sock"))
+    }
+}
+
 #[test]
 fn test_kv_client_lifecycle_and_arena_allocation() {
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -26,7 +36,7 @@ fn test_kv_client_lifecycle_and_arena_allocation() {
         .expect("tokio runtime");
 
     let pid = std::process::id();
-    let socket_path = std::env::temp_dir().join(format!("kv_client_test_{pid}.sock"));
+    let socket_path = short_socket_path(&format!("kv_client_test_{pid}.sock"), "1");
 
     let server_config = ServerConfig {
         socket_path: socket_path.clone(),
@@ -98,7 +108,7 @@ fn test_kv_client_with_request_hydrates_custom_geometry_header() {
         .expect("tokio runtime");
 
     let pid = std::process::id();
-    let socket_path = std::env::temp_dir().join(format!("kv_client_custom_geom_{pid}.sock"));
+    let socket_path = short_socket_path(&format!("kv_client_custom_geom_{pid}.sock"), "2");
     let _ = std::fs::remove_file(&socket_path);
 
     let server = KvServer::new(ServerConfig {
