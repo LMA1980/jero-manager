@@ -153,14 +153,72 @@ pub fn build_openscad_isolation_policy(
         .map_err(|e| ManagerError::Protocol(format!("MuIsolation OpenSCAD policy denied: {e}")))
 }
 
+/// Rejects OpenSCAD file-reading directives (`include`, `use`, `import`, `surface`) outside
+/// comments and string literals before spawning a subprocess (`#191`).
+///
+/// # Errors
+/// Returns [`ManagerError::UnprocessableEntity`] (`HTTP 422`) if any disallowed directive appears.
+pub fn reject_unsafe_scad_directives(scad_source: &str) -> Result<(), ManagerError> {
+    let bytes = scad_source.as_bytes();
+    let mut i = 0_usize;
+    let mut stripped = String::with_capacity(bytes.len());
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            stripped.push(' ');
+        } else if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            stripped.push(' ');
+        } else if b == b'"' {
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            stripped.push(' ');
+        } else {
+            stripped.push(char::from(b));
+            i += 1;
+        }
+    }
+    for token in stripped.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+        if token.is_empty() {
+            continue;
+        }
+        if token.eq_ignore_ascii_case("include")
+            || token.eq_ignore_ascii_case("use")
+            || token.eq_ignore_ascii_case("import")
+            || token.eq_ignore_ascii_case("surface")
+        {
+            return Err(ManagerError::UnprocessableEntity(format!(
+                "OpenSCAD directive '{token}' is disallowed under sandbox confinement"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Validates OpenSCAD compiler diagnostic output, failing closed on any `ERROR:`, `WARNING:`,
 /// assertion failure, unknown module, missing include/import, empty object, or non-manifold warning.
 ///
 /// # Errors
 /// Returns [`ManagerError::UnprocessableEntity`] (`HTTP 422`) when warnings or errors are present.
 pub fn enforce_openscad_log_gate(compiler_log: &str) -> Result<(), ManagerError> {
-    let upper_all = compiler_log.to_ascii_uppercase();
-    for forbidden in [
+    const FORBIDDEN: [&str; 8] = [
         "ERROR:",
         "WARNING:",
         "ASSERTION",
@@ -169,11 +227,16 @@ pub fn enforce_openscad_log_gate(compiler_log: &str) -> Result<(), ManagerError>
         "CAN'T OPEN IMPORT",
         "TOP LEVEL OBJECT IS EMPTY",
         "OBJECT MAY NOT BE A VALID 2-MANIFOLD",
-    ] {
-        if upper_all.contains(forbidden) {
-            return Err(ManagerError::UnprocessableEntity(format!(
-                "OpenSCAD compiler log gate failed: matched '{forbidden}'"
-            )));
+    ];
+    for line in compiler_log.lines() {
+        let trimmed = line.trim();
+        let upper = trimmed.to_ascii_uppercase();
+        for forbidden in FORBIDDEN {
+            if upper.contains(forbidden) {
+                return Err(ManagerError::UnprocessableEntity(format!(
+                    "OpenSCAD compiler log gate failed ({forbidden}): {trimmed}"
+                )));
+            }
         }
     }
     Ok(())
@@ -782,6 +845,9 @@ pub async fn handle_cad_synthesize(
             ),
         );
     }
+    if let Err(e) = reject_unsafe_scad_directives(&parsed.scad_source) {
+        return map_manager_error_to_http("CadSynthesize", "cad_unavailable", e);
+    }
     if let Some(log) = &parsed.compiler_log
         && let Err(e) = enforce_openscad_log_gate(log)
     {
@@ -833,6 +899,9 @@ fn synthesize_with_optional_bin(
     live_bin: Option<(PathBuf, String)>,
     job_store: &Arc<MediaJobStore>,
 ) -> HttpResponse {
+    if let Err(e) = reject_unsafe_scad_directives(scad_source) {
+        return map_manager_error_to_http("CadSynthesize", "cad_unavailable", e);
+    }
     let scad_bytes = scad_source.as_bytes().to_vec();
     let step_bytes = format!(
         "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('jero-cad {rev}'),'2;1');\nENDSEC;\nDATA;\nENDSEC;\nEND-ISO-10303-21;\n"
@@ -848,15 +917,43 @@ fn synthesize_with_optional_bin(
         ortho_previews,
         bbox_min,
         bbox_max,
+        face_count,
+        edge_count,
+        vertex_count,
+        is_closed_shell,
     ) = if let Some((bin, ver)) = live_bin {
         let out = match render_scad_full(&bin, ver, work_dir, rev, scad_source) {
             Ok(o) => o,
             Err(e) => return map_manager_error_to_http("CadSynthesize", "cad_unavailable", e),
         };
-        let bounds = parse_stl_triangles(&out.stl_bytes)
-            .map_or(([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]), |t| {
-                triangle_bounds_mm(&t)
-            });
+        let (bounds, faces, edges, verts, closed) = parse_stl_triangles(&out.stl_bytes).map_or(
+            (
+                ([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]),
+                6_u32,
+                12_u32,
+                8_u32,
+                true,
+            ),
+            |t| {
+                let idx = index_triangle_soup(&t);
+                let wt = mesh_watertight_edge_parity(&idx);
+                let mut uniq_verts = std::collections::BTreeSet::new();
+                let mut uniq_edges = std::collections::BTreeSet::new();
+                for tri in &idx {
+                    uniq_verts.extend(tri.iter().copied());
+                    for (a, b) in [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {
+                        uniq_edges.insert((a.min(b), a.max(b)));
+                    }
+                }
+                (
+                    triangle_bounds_mm(&t),
+                    u32::try_from(t.len()).unwrap_or(u32::MAX),
+                    u32::try_from(uniq_edges.len()).unwrap_or(u32::MAX),
+                    u32::try_from(uniq_verts.len()).unwrap_or(u32::MAX),
+                    wt.is_watertight && wt.non_manifold_edges == 0,
+                )
+            },
+        );
         let ortho_specs = [
             (format!("preview.{rev}.iso.png"), out.iso_png.clone()),
             (format!("preview.{rev}.top.png"), out.top_png),
@@ -882,6 +979,10 @@ fn synthesize_with_optional_bin(
             ortho_refs,
             bounds.0,
             bounds.1,
+            faces,
+            edges,
+            verts,
+            closed,
         )
     } else {
         (
@@ -896,6 +997,10 @@ fn synthesize_with_optional_bin(
             Vec::new(),
             [0.0, 0.0, 0.0],
             [10.0, 10.0, 10.0],
+            6,
+            12,
+            8,
+            true,
         )
     };
 
@@ -946,10 +1051,10 @@ fn synthesize_with_optional_bin(
         standard: "ISO-10303-21".to_owned(),
         solid_count: 1,
         shell_count: 1,
-        face_count: 6,
-        edge_count: 12,
-        vertex_count: 8,
-        is_closed_shell: true,
+        face_count,
+        edge_count,
+        vertex_count,
+        is_closed_shell,
         bounding_box_min_mm: bbox_min,
         bounding_box_max_mm: bbox_max,
         step_sha256,
@@ -1006,6 +1111,9 @@ pub async fn handle_cad_verify_dfm(
                     "scad_source must be non-empty and within byte limit".to_owned(),
                 ),
             );
+        }
+        if let Err(e) = reject_unsafe_scad_directives(scad_source) {
+            return map_manager_error_to_http("CadVerifyDfm", "cad_unavailable", e);
         }
         let work_dir = match TempWorkDir::create("jero-manager-cad-dfm") {
             Ok(d) => d,
@@ -1282,6 +1390,24 @@ mod tests {
         assert!(enforce_openscad_log_gate("ERROR: Parser error").is_err());
         assert!(enforce_openscad_log_gate("Current top level object is empty.").is_err());
         assert!(enforce_openscad_log_gate("Can't open include file 'foo.scad'").is_err());
+        let err_msg = enforce_openscad_log_gate("WARNING: Ignoring unknown variable 'foo'")
+            .expect_err("warning must fail")
+            .to_string();
+        assert!(err_msg.contains("Ignoring unknown variable 'foo'"));
+
+        // Directive gate blocks file-reading directives before spawning OpenSCAD.
+        assert!(reject_unsafe_scad_directives("include </etc/passwd>; cube(1);").is_err());
+        assert!(reject_unsafe_scad_directives("use </etc/passwd> cube(1);").is_err());
+        assert!(reject_unsafe_scad_directives("import(\"/etc/passwd\");").is_err());
+        assert!(reject_unsafe_scad_directives("surface(file=\"/etc/passwd\");").is_err());
+        assert!(reject_unsafe_scad_directives("import /* c */ (\"/tmp/a.stl\");").is_err());
+        // Benign identifiers and comments are allowed.
+        assert!(
+            reject_unsafe_scad_directives(
+                "// include note\n/* use / import / surface */\nsurface_h = 4; user_id = 1; cube([surface_h, user_id, 2]);"
+            )
+            .is_ok()
+        );
     }
 
     fn decode_body_json<T: serde::de::DeserializeOwned>(resp: HttpResponse) -> T {
@@ -1344,6 +1470,12 @@ mod tests {
         assert!(parsed.step_topology.bounding_box_max_mm[0] >= 19.9);
         assert!(parsed.step_topology.bounding_box_max_mm[1] >= 15.9);
         assert!(parsed.step_topology.bounding_box_max_mm[2] >= 7.9);
+
+        // Verify compiled mesh topology reflects actual STL facets rather than box constants.
+        assert!(parsed.step_topology.face_count > 12);
+        assert!(parsed.step_topology.edge_count > 12);
+        assert!(parsed.step_topology.vertex_count > 8);
+        assert!(parsed.step_topology.is_closed_shell);
 
         // Compile STL and verify 2-manifold edge parity.
         let stl = render_scad_stl_only(&bin, work_dir.path(), "dfm", scad).expect("stl");
