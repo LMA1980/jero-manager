@@ -816,6 +816,31 @@ async fn test_qoe_cad_dfm_provenance_and_specialized_verticals() {
         .await;
     assert_eq!(cad_warn.status, 422);
 
+    let cad_directive = server
+        .route_request(auth_post(
+            "/v1/cad/synthesize",
+            "op",
+            serde_json::json!({ "revision_id": "v01", "scad_source": "include </etc/passwd>; cube([10,10,10]);" }),
+        ))
+        .await;
+    assert_eq!(cad_directive.status, 422);
+
+    let cad_import = server
+        .route_request(auth_post(
+            "/v1/cad/verify-dfm",
+            "op",
+            serde_json::json!({
+                "material": "petg",
+                "nozzle_mm": 0.4,
+                "layer_height_mm": 0.2,
+                "scad_source": "import(\"/etc/passwd\");",
+                "min_wall_thickness_mm": 2.4,
+                "min_clearance_mm": 0.35
+            }),
+        ))
+        .await;
+    assert_eq!(cad_import.status, 422);
+
     let cad_ok = server
         .route_request(auth_post(
             "/v1/cad/synthesize",
@@ -829,6 +854,31 @@ async fn test_qoe_cad_dfm_provenance_and_specialized_verticals() {
         cad_json["artifacts"].as_array().expect("artifacts").len(),
         5
     );
+    if cad_json["rendered_live"].as_bool() == Some(true) {
+        assert_eq!(
+            cad_json["ortho_previews"]
+                .as_array()
+                .expect("ortho_previews")
+                .len(),
+            4
+        );
+    }
+
+    let cad_dfm = server
+        .route_request(auth_post(
+            "/v1/cad/verify-dfm",
+            "op",
+            serde_json::json!({
+                "material": "petg",
+                "nozzle_mm": 0.4,
+                "layer_height_mm": 0.2,
+                "scad_source": "cube([20, 12, 6]);",
+                "min_wall_thickness_mm": 2.4,
+                "min_clearance_mm": 0.35
+            }),
+        ))
+        .await;
+    assert_eq!(cad_dfm.status, 200);
 
     let cad_nest = server
         .route_request(auth_post(
