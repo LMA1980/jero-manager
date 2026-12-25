@@ -33,6 +33,7 @@ use crate::domain::{
     resolve_worker_compute_mask, validate_model_id,
 };
 use crate::error::ManagerError;
+use crate::residency::{ENV_JERO_ENGINE_MEMORY_MODE, ENV_JERO_RESIDENCY_MODE, MemoryResidencyMode};
 
 /// Primary environment variable overriding the compute worker (`jero-engine`) binary path.
 pub const ENV_JERO_ENGINE_BIN: &str = "JERO_ENGINE_BIN";
@@ -223,6 +224,9 @@ pub struct WorkerPlacement {
     pub pass_timeout: Option<Duration>,
     /// Authoritative tuning profile configuration (ADR-031, ADR-032).
     pub tuning: Option<TuningProfile>,
+    /// Per-model weight memory residency mode propagated to worker processes.
+    pub residency_mode: MemoryResidencyMode,
+    residency_mode_explicit: bool,
 }
 
 impl WorkerPlacement {
@@ -246,6 +250,8 @@ impl WorkerPlacement {
             heartbeat_timeout: None,
             pass_timeout: None,
             tuning: None,
+            residency_mode: MemoryResidencyMode::default(),
+            residency_mode_explicit: false,
         }
     }
 
@@ -285,7 +291,19 @@ impl WorkerPlacement {
             heartbeat_timeout: None,
             pass_timeout: None,
             tuning: Some(tuning),
+            residency_mode: MemoryResidencyMode::default(),
+            residency_mode_explicit: false,
         }
+    }
+
+    /// Sets the per-model [`MemoryResidencyMode`] propagated via `jero-engine`'s
+    /// `--memory-mode <mlock|auto|mmap>`, [`ENV_JERO_ENGINE_MEMORY_MODE`], and
+    /// [`ENV_JERO_RESIDENCY_MODE`].
+    #[must_use]
+    pub const fn with_residency_mode(mut self, mode: MemoryResidencyMode) -> Self {
+        self.residency_mode = mode;
+        self.residency_mode_explicit = true;
+        self
     }
 
     /// Sets thread count.
@@ -1087,6 +1105,35 @@ impl Drop for ManagedWorker {
     }
 }
 
+fn build_worker_command(
+    bin_path: &Path,
+    placement: &WorkerPlacement,
+) -> Result<Command, ManagerError> {
+    let mut cmd = Command::new(bin_path);
+    cmd.arg("--model").arg(&placement.weights_path);
+    cmd.arg("--socket").arg(&placement.socket_path);
+    cmd.arg("--cluster").arg(&placement.cluster);
+
+    if placement.affinity.is_some() {
+        let compute_mask = resolve_worker_compute_mask(placement)?;
+        cmd.arg("--affinity").arg(format!("0x{compute_mask:04X}"));
+    }
+    if let Some(threads) = placement.threads {
+        cmd.arg("--threads").arg(threads.to_string());
+    }
+    if let Some(limit) = placement.memlock_limit {
+        cmd.arg("--memlock-limit").arg(limit.to_string());
+    }
+    if placement.residency_mode_explicit {
+        let engine_mode = placement.residency_mode.engine_memory_mode();
+        cmd.arg("--memory-mode").arg(engine_mode);
+        cmd.env(ENV_JERO_ENGINE_MEMORY_MODE, engine_mode);
+        cmd.env(ENV_JERO_RESIDENCY_MODE, placement.residency_mode.as_str());
+    }
+    cmd.arg("--model-id").arg(&placement.model_id);
+    Ok(cmd)
+}
+
 /// Spawns an isolated `k3-worker` process and establishes UDS IPC with arena transfer.
 #[allow(clippy::too_many_lines, clippy::similar_names)]
 fn spawn_and_attach_process(
@@ -1128,22 +1175,7 @@ fn spawn_and_attach_process(
     };
 
     // 3. Spawn isolated compute worker process
-    let mut cmd = Command::new(&bin_path);
-    cmd.arg("--model").arg(&placement.weights_path);
-    cmd.arg("--socket").arg(&placement.socket_path);
-    cmd.arg("--cluster").arg(&placement.cluster);
-
-    if placement.affinity.is_some() {
-        let compute_mask = resolve_worker_compute_mask(placement)?;
-        cmd.arg("--affinity").arg(format!("0x{compute_mask:04X}"));
-    }
-    if let Some(threads) = placement.threads {
-        cmd.arg("--threads").arg(threads.to_string());
-    }
-    if let Some(limit) = placement.memlock_limit {
-        cmd.arg("--memlock-limit").arg(limit.to_string());
-    }
-    cmd.arg("--model-id").arg(&placement.model_id);
+    let mut cmd = build_worker_command(&bin_path, placement)?;
 
     let mut child = cmd.spawn().map_err(|e| {
         let _ = fs::remove_file(socket_path);
@@ -2106,5 +2138,51 @@ mod tests {
             found_fallback,
             PathBuf::from("/build/target_shared/llvm-cov-target/debug/jero-engine")
         );
+    }
+
+    #[test]
+    fn test_build_worker_command_propagates_residency_mode() {
+        let default_placement =
+            WorkerPlacement::new("default-model", "/models/def.gguf", "/tmp/def.sock", "x100");
+        let default_cmd =
+            build_worker_command(Path::new("/usr/local/bin/jero-engine"), &default_placement)
+                .expect("build default worker command");
+        let default_args: Vec<&std::ffi::OsStr> = default_cmd.get_args().collect();
+        assert!(
+            !default_args.iter().any(|a| *a == "--memory-mode"),
+            "default placement must omit --memory-mode for backward compatibility"
+        );
+        assert!(
+            !default_cmd
+                .get_envs()
+                .any(|(k, _)| k == ENV_JERO_ENGINE_MEMORY_MODE || k == ENV_JERO_RESIDENCY_MODE)
+        );
+
+        let placement =
+            WorkerPlacement::new("nvme-model", "/models/nvme.gguf", "/tmp/nvme.sock", "x100")
+                .with_residency_mode(MemoryResidencyMode::AdaptiveZeroCopyNvme);
+
+        let cmd = build_worker_command(Path::new("/usr/local/bin/jero-engine"), &placement)
+            .expect("build worker command");
+        let args: Vec<&std::ffi::OsStr> = cmd.get_args().collect();
+        let pos = args
+            .iter()
+            .position(|a| *a == "--memory-mode")
+            .expect("--memory-mode arg present");
+        assert_eq!(args[pos + 1], "auto");
+
+        let engine_env = cmd
+            .get_envs()
+            .find(|(k, _)| *k == ENV_JERO_ENGINE_MEMORY_MODE)
+            .and_then(|(_, v)| v)
+            .expect("JERO_ENGINE_MEMORY_MODE env present");
+        assert_eq!(engine_env, "auto");
+
+        let env_val = cmd
+            .get_envs()
+            .find(|(k, _)| *k == ENV_JERO_RESIDENCY_MODE)
+            .and_then(|(_, v)| v)
+            .expect("JERO_RESIDENCY_MODE env present");
+        assert_eq!(env_val, "adaptive_zero_copy_nvme");
     }
 }
