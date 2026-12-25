@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use super::cas::ContentAddressedStore;
 use super::sha256::Sha256;
 use crate::persistence::{BlobReferenceRecord, CasCatalog, DerivedBlobRecord, ModelBlobRecord};
+use crate::residency::{MemoryResidencyMode, evaluate_residency_memlock_admission};
 
 /// Operator-configurable retention policy for original source weights after a derived layout is generated (US-21 Scenario 2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -85,6 +86,39 @@ pub enum StaleRecipeOutcome {
     },
 }
 
+/// Enforces memory admission accounting for simultaneously loaded weight layouts under an explicit
+/// [`MemoryResidencyMode`].
+///
+/// Under [`MemoryResidencyMode::LockedRam`], read-only source and derived layout bytes are counted
+/// together with locked KV/scratch arenas against `rlimit_memlock_bytes` and `available_ram_bytes`.
+/// Under [`MemoryResidencyMode::AdaptiveZeroCopyNvme`] (when total required bytes exceed bounds)
+/// or [`MemoryResidencyMode::ForceZeroCopyNvme`], read-only `ime_tile_8x16` and source weight files
+/// may be memory-mapped read-only from `NVMe` without counting against `RLIMIT_MEMLOCK`, while locked
+/// KV/scratch arenas remain strictly bounded.
+///
+/// Returns the concrete effective residency mode (`LockedRam` or `ForceZeroCopyNvme`).
+///
+/// # Errors
+/// Returns [`K3Error::InsufficientLockableMemory`] when required locked bytes exceed bounds.
+pub fn check_derived_memory_admission_with_residency(
+    current_locked_bytes: u64,
+    additional_layout_bytes: u64,
+    kv_arena_bytes: u64,
+    available_ram_bytes: u64,
+    rlimit_memlock_bytes: u64,
+    residency_mode: MemoryResidencyMode,
+) -> Result<MemoryResidencyMode, K3Error> {
+    let weight_bytes = current_locked_bytes.saturating_add(additional_layout_bytes);
+    let report = evaluate_residency_memlock_admission(
+        weight_bytes,
+        kv_arena_bytes,
+        available_ram_bytes,
+        rlimit_memlock_bytes,
+        residency_mode,
+    )?;
+    Ok(report.effective_mode)
+}
+
 /// Enforces memory admission accounting for simultaneously loaded weight layouts (US-21, ADR-037).
 ///
 /// Refuses load with [`K3Error::InsufficientLockableMemory`] if total required locked bytes
@@ -99,23 +133,15 @@ pub fn check_derived_memory_admission(
     available_ram_bytes: u64,
     rlimit_memlock_bytes: u64,
 ) -> Result<(), K3Error> {
-    let total_required = current_locked_bytes
-        .saturating_add(additional_layout_bytes)
-        .saturating_add(kv_arena_bytes);
-
-    if (rlimit_memlock_bytes > 0 && total_required > rlimit_memlock_bytes)
-        || (available_ram_bytes > 0 && total_required > available_ram_bytes)
-    {
-        return Err(K3Error::InsufficientLockableMemory {
-            required_bytes: total_required,
-            weight_bytes: current_locked_bytes.saturating_add(additional_layout_bytes),
-            kv_bytes: kv_arena_bytes,
-            available_bytes: available_ram_bytes,
-            rlimit_memlock_bytes,
-        });
-    }
-
-    Ok(())
+    check_derived_memory_admission_with_residency(
+        current_locked_bytes,
+        additional_layout_bytes,
+        kv_arena_bytes,
+        available_ram_bytes,
+        rlimit_memlock_bytes,
+        MemoryResidencyMode::LockedRam,
+    )
+    .map(|_| ())
 }
 
 /// Manager for derived weight layout caching, retention lifecycle, and stale recipe detection.
@@ -897,6 +923,99 @@ mod tests {
             // Rows 10..15 in the second row tile (tile offset 256) must be zero-padded
             let tile1_k0 = &expert_slice[256..256 + 128];
             assert!(tile1_k0[2 * 16..].iter().all(|&b| b == 0));
+        }
+    }
+
+    #[test]
+    fn test_check_derived_memory_admission_with_residency() {
+        let mib = 1024 * 1024_u64;
+        let source_bytes = 32 * mib;
+        let derived_tile_bytes = 40 * mib;
+        let kv_arena_bytes = 4 * mib;
+        let available_ram = 128 * mib;
+        let rlimit_memlock = 64 * mib;
+
+        // LockedRam rejects combined source + derived + KV exceeding 64 MiB
+        let err_locked = check_derived_memory_admission_with_residency(
+            source_bytes,
+            derived_tile_bytes,
+            kv_arena_bytes,
+            available_ram,
+            rlimit_memlock,
+            MemoryResidencyMode::LockedRam,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err_locked,
+            K3Error::InsufficientLockableMemory { .. }
+        ));
+
+        // Backward-compatible check_derived_memory_admission preserves locked refusal
+        let err_compat = check_derived_memory_admission(
+            source_bytes,
+            derived_tile_bytes,
+            kv_arena_bytes,
+            available_ram,
+            rlimit_memlock,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err_compat,
+            K3Error::InsufficientLockableMemory { .. }
+        ));
+
+        // AdaptiveZeroCopyNvme permits read-only ime_tile_8x16 NVMe mmap when total > ceiling
+        let adaptive_mode = check_derived_memory_admission_with_residency(
+            source_bytes,
+            derived_tile_bytes,
+            kv_arena_bytes,
+            available_ram,
+            rlimit_memlock,
+            MemoryResidencyMode::AdaptiveZeroCopyNvme,
+        )
+        .unwrap();
+        assert_eq!(adaptive_mode, MemoryResidencyMode::ForceZeroCopyNvme);
+
+        // AdaptiveZeroCopyNvme stays locked when combined footprint fits within ceiling
+        let adaptive_fit = check_derived_memory_admission_with_residency(
+            16 * mib,
+            24 * mib,
+            kv_arena_bytes,
+            available_ram,
+            rlimit_memlock,
+            MemoryResidencyMode::AdaptiveZeroCopyNvme,
+        )
+        .unwrap();
+        assert_eq!(adaptive_fit, MemoryResidencyMode::LockedRam);
+
+        // ForceZeroCopyNvme excludes read-only tile bytes even when footprint fits
+        let forced_mode = check_derived_memory_admission_with_residency(
+            16 * mib,
+            24 * mib,
+            kv_arena_bytes,
+            available_ram,
+            rlimit_memlock,
+            MemoryResidencyMode::ForceZeroCopyNvme,
+        )
+        .unwrap();
+        assert_eq!(forced_mode, MemoryResidencyMode::ForceZeroCopyNvme);
+
+        // Locked KV arena exceeding RLIMIT_MEMLOCK must fail closed in every mode
+        for mode in [
+            MemoryResidencyMode::LockedRam,
+            MemoryResidencyMode::AdaptiveZeroCopyNvme,
+            MemoryResidencyMode::ForceZeroCopyNvme,
+        ] {
+            let err = check_derived_memory_admission_with_residency(
+                source_bytes,
+                derived_tile_bytes,
+                80 * mib,
+                available_ram,
+                rlimit_memlock,
+                mode,
+            )
+            .unwrap_err();
+            assert!(matches!(err, K3Error::InsufficientLockableMemory { .. }));
         }
     }
 }

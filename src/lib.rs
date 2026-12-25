@@ -17,6 +17,7 @@ pub mod prefix;
 pub mod prompt;
 pub mod protocol;
 pub mod queue;
+pub mod residency;
 pub mod router;
 pub mod runtime;
 pub mod scheduler;
@@ -47,11 +48,12 @@ pub use store::{
     ProcessMapsScanner, RealProcMapsScanner, RecipeDescriptor, ResolvedAlias, RetentionPolicy,
     Sha256, ShardedIngestionSummary, StagingCleanupReport, StaleRecipeOutcome,
     StorageGarbageCollector, WeightInspectionReport, check_derived_memory_admission,
-    cleanup_orphaned_staging_partials, hex_encode, ingest_pipeline_manifest,
-    ingest_sharded_safetensors_index, inspect_gguf_bytes, inspect_safetensors_bytes,
-    inspect_weight_file, parse_alias_id, parse_llamaguard_hazard,
-    repack_phi3_fused_tensor_ime_8x16, resolve_catalog_path, resolve_default_store_root,
-    unpin_pipeline_manifest, validate_path_component,
+    check_derived_memory_admission_with_residency, cleanup_orphaned_staging_partials, hex_encode,
+    ingest_pipeline_manifest, ingest_sharded_safetensors_files, ingest_sharded_safetensors_index,
+    ingest_split_gguf_shards, inspect_gguf_bytes, inspect_safetensors_bytes, inspect_weight_file,
+    parse_alias_id, parse_llamaguard_hazard, repack_phi3_fused_tensor_ime_8x16,
+    resolve_catalog_path, resolve_default_store_root, unpin_pipeline_manifest,
+    validate_path_component,
 };
 
 pub use protocol::{
@@ -149,6 +151,10 @@ pub use queue::{
     DEFAULT_KEEP_ALIVE_INTERVAL, DEFAULT_MAX_QUEUE_DEPTH, DEFAULT_MIN_RETRY_AFTER_SECS,
     DEFAULT_PASSES_PER_REQUEST, ModelAdmissionQueue, QueueMetrics, QueuePermit, QueueSseFrame,
     QueuedRequest,
+};
+pub use residency::{
+    ENV_JERO_ENGINE_MEMORY_MODE, ENV_JERO_RESIDENCY_MODE, MemoryResidencyMode,
+    ResidencyAdmissionReport, evaluate_residency_memlock_admission, resolve_effective_residency,
 };
 pub use router::{
     DecisionRouter, ExecutionAssessment, FunctionalTokenMap, ModelCapability, ModelTarget,

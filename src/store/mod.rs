@@ -17,8 +17,8 @@ pub use cas::{
 };
 pub use derived::{
     DerivedBlobManager, DerivedResolution, RetentionPolicy, StaleRecipeOutcome,
-    check_derived_memory_admission, repack_phi3_fused_tensor_ime_8x16,
-    repack_stacked_moe_experts_ime_8x16,
+    check_derived_memory_admission, check_derived_memory_admission_with_residency,
+    repack_phi3_fused_tensor_ime_8x16, repack_stacked_moe_experts_ime_8x16,
 };
 pub use filter::{
     AlignedPromptEnvironment, CandidateSuitability, CapabilityFilter, RecipeDescriptor,
@@ -31,6 +31,7 @@ pub use gc::{
 pub use pipeline::{
     MAX_SHARD_INDEX_JSON_BYTES, PipelineIngestionSummary, ShardedIngestionSummary,
     StagingCleanupReport, cleanup_orphaned_staging_partials, ingest_pipeline_manifest,
-    ingest_sharded_safetensors_index, unpin_pipeline_manifest,
+    ingest_sharded_safetensors_files, ingest_sharded_safetensors_index, ingest_split_gguf_shards,
+    unpin_pipeline_manifest,
 };
 pub use sha256::{Sha256, hex_encode};

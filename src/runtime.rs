@@ -36,6 +36,7 @@ use crate::protocol::{
     RerankRequest, RerankResponse, VisionSoftPromptBundle,
 };
 use crate::queue::AdmissionQueueManager;
+use crate::residency::MemoryResidencyMode;
 use crate::router::DecisionRouter;
 use crate::scheduler::MultiModelScheduler;
 use crate::store::MachineFeatureSchema;
@@ -130,6 +131,9 @@ pub struct ModelPlacementRecord {
     /// Actionable advisory notice when unprofiled.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub advisory_notice: Option<String>,
+    /// Per-model weight memory residency mode (locked RAM vs. zero-copy `NVMe` `mmap`).
+    #[serde(default)]
+    pub residency_mode: MemoryResidencyMode,
     /// Unix creation timestamp in seconds.
     pub created: u64,
 }
@@ -169,6 +173,7 @@ impl ModelPlacementRecord {
             lend_idle_cores,
             borrow_idle_cores,
             advisory_notice,
+            residency_mode: MemoryResidencyMode::default(),
             created,
         }
     }
@@ -207,8 +212,16 @@ impl ModelPlacementRecord {
             lend_idle_cores,
             borrow_idle_cores,
             advisory_notice,
+            residency_mode: MemoryResidencyMode::default(),
             created,
         }
+    }
+
+    /// Sets the per-model [`MemoryResidencyMode`] using builder syntax.
+    #[must_use]
+    pub const fn with_residency_mode(mut self, mode: MemoryResidencyMode) -> Self {
+        self.residency_mode = mode;
+        self
     }
 
     /// Converts this placement record to an `OpenAI` `/v1/models`-compatible [`ModelEntry`].
@@ -330,6 +343,14 @@ pub enum AdminCommand {
         /// Operator tuning profile configuration.
         profile: TuningProfile,
     },
+    /// Configure the per-model weight [`MemoryResidencyMode`] without modifying `jero-core`'s
+    /// `TuningProfile` schema.
+    SetModelResidencyMode {
+        /// Model identifier.
+        model_id: String,
+        /// Requested weight memory residency policy.
+        mode: MemoryResidencyMode,
+    },
     /// Query operational model audit event history.
     GetAuditEvents,
     /// Generate advisory tuning recommendations based on live metrics and hardware ceilings (US-08 Scenario 2).
@@ -371,6 +392,13 @@ pub enum AdminResponse {
     ModelList(Vec<ModelEntry>),
     /// Confirmation that operator tuning profile was applied.
     TuningProfileApplied(String),
+    /// Confirmation that a model's [`MemoryResidencyMode`] was updated.
+    ModelResidencyModeUpdated {
+        /// Model identifier.
+        model_id: String,
+        /// Updated residency policy.
+        mode: MemoryResidencyMode,
+    },
     /// Model operational audit event history.
     AuditEvents(Vec<ModelAuditEvent>),
     /// Tuning advisory recommendation generated on demand (US-08 Scenario 2).
@@ -2776,6 +2804,47 @@ impl ControlPlaneRuntime {
         Ok(())
     }
 
+    /// Updates a registered model's [`MemoryResidencyMode`] override.
+    ///
+    /// # Errors
+    /// Returns [`ManagerError::ModelNotFound`] if `model_id` is not registered, or an affinity
+    /// error if `model_id` fails validation.
+    pub fn set_model_residency_mode(
+        &self,
+        model_id: &str,
+        mode: MemoryResidencyMode,
+    ) -> Result<(), ManagerError> {
+        let _ = self.execute_admin(AdminCommand::SetModelResidencyMode {
+            model_id: model_id.to_owned(),
+            mode,
+        })?;
+        Ok(())
+    }
+
+    /// Returns the configured [`MemoryResidencyMode`] for `model_id`, if registered.
+    #[must_use]
+    pub fn model_residency_mode(&self, model_id: &str) -> Option<MemoryResidencyMode> {
+        let map = self
+            .placements
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        map.get(model_id).map(|r| r.residency_mode)
+    }
+
+    /// Applies an operator tuning profile together with an explicit [`MemoryResidencyMode`].
+    ///
+    /// # Errors
+    /// Returns [`ManagerError::ModelNotFound`] if `model_id` is not registered.
+    pub fn apply_tuning_profile_with_residency(
+        &self,
+        model_id: &str,
+        profile: TuningProfile,
+        residency_mode: MemoryResidencyMode,
+    ) -> Result<(), ManagerError> {
+        self.apply_tuning_profile(model_id, profile)?;
+        self.set_model_residency_mode(model_id, residency_mode)
+    }
+
     /// Returns a snapshot of all recorded operational model audit events.
     #[must_use]
     pub fn audit_events(&self) -> Vec<ModelAuditEvent> {
@@ -2997,6 +3066,15 @@ impl ControlPlaneRuntime {
                 push_audit_event_monotonic(audit_events, event);
 
                 Ok(AdminResponse::TuningProfileApplied(model_id))
+            }
+            AdminCommand::SetModelResidencyMode { model_id, mode } => {
+                crate::domain::validate_model_id(&model_id)?;
+                let mut map = placements.write().unwrap_or_else(PoisonError::into_inner);
+                let record = map
+                    .get_mut(&model_id)
+                    .ok_or_else(|| ManagerError::ModelNotFound(model_id.clone()))?;
+                record.residency_mode = mode;
+                Ok(AdminResponse::ModelResidencyModeUpdated { model_id, mode })
             }
             AdminCommand::GetAuditEvents => {
                 let events = audit_events
@@ -3544,5 +3622,61 @@ mod tests {
             }
             other => panic!("expected AuditEvents response, got {other:?}"),
         }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_model_residency_mode_admin_and_serde_default() {
+        let runtime = build_test_runtime();
+
+        runtime
+            .execute_admin(AdminCommand::RegisterModel {
+                model_id: "residency-model".to_owned(),
+                weights_path: PathBuf::from("/models/residency.gguf"),
+                cluster: "x100".to_owned(),
+            })
+            .expect("register model");
+
+        assert_eq!(
+            runtime.model_residency_mode("residency-model"),
+            Some(MemoryResidencyMode::LockedRam)
+        );
+
+        let resp = runtime
+            .execute_admin(AdminCommand::SetModelResidencyMode {
+                model_id: "residency-model".to_owned(),
+                mode: MemoryResidencyMode::AdaptiveZeroCopyNvme,
+            })
+            .expect("set residency mode");
+        assert_eq!(
+            resp,
+            AdminResponse::ModelResidencyModeUpdated {
+                model_id: "residency-model".to_owned(),
+                mode: MemoryResidencyMode::AdaptiveZeroCopyNvme,
+            }
+        );
+        assert_eq!(
+            runtime.model_residency_mode("residency-model"),
+            Some(MemoryResidencyMode::AdaptiveZeroCopyNvme)
+        );
+
+        // Deserializing legacy ModelPlacementRecord JSON without `residency_mode` defaults to LockedRam
+        let record = runtime
+            .model_placement_snapshots()
+            .into_iter()
+            .find(|r| r.model_id == "residency-model")
+            .expect("placement snapshot");
+        let mut value = serde_json::to_value(&record).expect("serialize placement");
+        assert_eq!(
+            value["residency_mode"],
+            serde_json::json!("adaptive_zero_copy_nvme")
+        );
+        value.as_object_mut().unwrap().remove("residency_mode");
+        let legacy_decoded: ModelPlacementRecord =
+            serde_json::from_value(value).expect("deserialize legacy placement");
+        assert_eq!(
+            legacy_decoded.residency_mode,
+            MemoryResidencyMode::LockedRam
+        );
     }
 }
