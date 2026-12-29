@@ -1,0 +1,1871 @@
+//! Task-aware multi-host model router with anti-thrashing residency control (`#202`, `#204`).
+//!
+//! Coordinates warm local inference (`jero-engine --standalone --serve-openai` on loopback),
+//! optional remote OpenAI-compatible HTTP/mTLS endpoints or `jero-engine --rpc-listen` mTLS peers,
+//! and optional distributed pipeline (`--distributed --layer-split`) execution.
+
+use std::collections::HashSet;
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::mcp::compress::{CompressOptions, compress_log, looks_like_log};
+use crate::mcp::tokens::{TokenLedger, TokenStats};
+
+const DEFAULT_MIN_SWAP_INTERVAL_SECS: u64 = 120;
+const DEFAULT_MIN_FREE_RAM_MIB: u64 = 4096;
+const DEFAULT_IDLE_UNLOAD_SECS: u64 = 600;
+const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 1500;
+const DEFAULT_REQUEST_TIMEOUT_MS: u64 = 60_000;
+const DEFAULT_WARM_STARTUP_TIMEOUT_MS: u64 = 20_000;
+const DEFAULT_MAX_CHUNK_CHARS: usize = 6000;
+const DEFAULT_MAX_TOKENS: usize = 256;
+const MAX_HTTP_BODY_BYTES: usize = 8 * 1024 * 1024;
+
+/// Residency policy governing model swaps on the local host to prevent RAM/swap thrashing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResidencyPolicy {
+    /// Keeps one warm local model pinned and offloads heavy reasoning tasks to the remote peer.
+    #[default]
+    DualHostSplit,
+    /// Never swaps the pinned local model regardless of task kind.
+    SinglePinned,
+    /// Permits local swaps only after `min_swap_interval_secs` and when free RAM allows.
+    BoundedLru,
+}
+
+impl ResidencyPolicy {
+    /// Parses a residency policy string from env vars or CLI args.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "dual_host_split" | "dual-host-split" | "dual" => Some(Self::DualHostSplit),
+            "single_pinned" | "single-pinned" | "single" => Some(Self::SinglePinned),
+            "bounded_lru" | "bounded-lru" | "lru" => Some(Self::BoundedLru),
+            _ => None,
+        }
+    }
+
+    /// Canonical `snake_case` policy identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DualHostSplit => "dual_host_split",
+            Self::SinglePinned => "single_pinned",
+            Self::BoundedLru => "bounded_lru",
+        }
+    }
+}
+
+/// Anti-thrashing residency parameters.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ResidencyConfig {
+    /// Active residency enforcement policy.
+    pub policy: ResidencyPolicy,
+    /// Maximum local models kept resident simultaneously (`1` in current supervisor).
+    pub max_local_resident_models: usize,
+    /// Minimum elapsed seconds between local model swaps in `bounded_lru` mode.
+    pub min_swap_interval_secs: u64,
+    /// Minimum host available RAM (MiB) required before swapping local models.
+    pub min_free_ram_mib: u64,
+    /// Idle seconds after which an unused local worker may be unloaded (`0` disables).
+    pub idle_unload_secs: u64,
+}
+
+impl Default for ResidencyConfig {
+    fn default() -> Self {
+        Self {
+            policy: ResidencyPolicy::DualHostSplit,
+            max_local_resident_models: 1,
+            min_swap_interval_secs: DEFAULT_MIN_SWAP_INTERVAL_SECS,
+            min_free_ram_mib: DEFAULT_MIN_FREE_RAM_MIB,
+            idle_unload_secs: DEFAULT_IDLE_UNLOAD_SECS,
+        }
+    }
+}
+
+/// Logical task class used by `local_assist` to pick the best resident host and model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskKind {
+    /// Automatically classify from instruction and input contents.
+    #[default]
+    Auto,
+    /// Build, clippy, test, or CI log triage.
+    LogTriage,
+    /// Fast summarization of prose, docs, or compressed logs.
+    FastSummary,
+    /// Code explanation and targeted file review.
+    CodeExplain,
+    /// Draft commit messages, changelogs, or PR descriptions.
+    PrDraft,
+    /// Deeper architectural reasoning, audit, or root-cause analysis.
+    DeepReasoning,
+    /// Explicit multi-host layer-split pipeline execution.
+    DistributedPipeline,
+}
+
+impl TaskKind {
+    /// Parses a task kind string from MCP tool parameters.
+    #[must_use]
+    pub fn parse(raw: Option<&str>) -> Self {
+        match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+            Some("log_triage" | "log-triage" | "log" | "triage") => Self::LogTriage,
+            Some("fast_summary" | "fast-summary" | "summary" | "summarize") => Self::FastSummary,
+            Some("code_explain" | "code-explain" | "code" | "explain") => Self::CodeExplain,
+            Some("pr_draft" | "pr-draft" | "pr") => Self::PrDraft,
+            Some("deep_reasoning" | "deep-reasoning" | "reasoning" | "deep" | "audit") => {
+                Self::DeepReasoning
+            }
+            Some("distributed_pipeline" | "distributed-pipeline" | "distributed" | "pipeline") => {
+                Self::DistributedPipeline
+            }
+            _ => Self::Auto,
+        }
+    }
+
+    /// Canonical `snake_case` identifier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::LogTriage => "log_triage",
+            Self::FastSummary => "fast_summary",
+            Self::CodeExplain => "code_explain",
+            Self::PrDraft => "pr_draft",
+            Self::DeepReasoning => "deep_reasoning",
+            Self::DistributedPipeline => "distributed_pipeline",
+        }
+    }
+}
+
+/// Optional mutual-TLS client certificate settings.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TlsClientPaths {
+    /// CA certificate bundle PEM path.
+    pub ca_path: Option<PathBuf>,
+    /// Client certificate chain PEM path.
+    pub cert_path: Option<PathBuf>,
+    /// Client private key PEM path.
+    pub key_path: Option<PathBuf>,
+    /// Optional TLS SNI / SAN override hostname.
+    pub server_name: Option<String>,
+}
+
+/// Local model profile managed by the warm `jero-engine --standalone --serve-openai` supervisor.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LocalModelProfile {
+    /// Short alias (e.g. `"fast"`, `"coder"`).
+    pub alias: String,
+    /// Path to local GGUF model weights.
+    pub model_path: PathBuf,
+    /// Cluster label passed to `jero-engine --cluster`.
+    #[serde(default = "default_cluster")]
+    pub cluster: String,
+    /// Optional explicit worker thread count.
+    #[serde(default)]
+    pub threads: Option<usize>,
+    /// Context window capacity.
+    #[serde(default = "default_n_ctx")]
+    pub n_ctx: usize,
+    /// Task roles preferred for this model profile.
+    #[serde(default)]
+    pub roles: Vec<TaskKind>,
+    /// Marks this profile as the pinned default under `dual_host_split` / `single_pinned`.
+    #[serde(default)]
+    pub pinned_default: bool,
+}
+
+fn default_cluster() -> String {
+    "auto".to_owned()
+}
+
+const fn default_n_ctx() -> usize {
+    2048
+}
+
+const fn default_connect_timeout_ms() -> u64 {
+    DEFAULT_CONNECT_TIMEOUT_MS
+}
+
+const fn default_request_timeout_ms() -> u64 {
+    DEFAULT_REQUEST_TIMEOUT_MS
+}
+
+const fn default_max_chunk_chars() -> usize {
+    DEFAULT_MAX_CHUNK_CHARS
+}
+
+const fn default_warm_startup_timeout_ms() -> u64 {
+    DEFAULT_WARM_STARTUP_TIMEOUT_MS
+}
+
+const fn default_max_tokens() -> usize {
+    DEFAULT_MAX_TOKENS
+}
+
+fn default_remote_label() -> String {
+    "remote-peer".to_owned()
+}
+
+fn default_openai_model() -> String {
+    "jero".to_owned()
+}
+
+/// Transport protocol used to reach a remote compute peer.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RemoteTransport {
+    /// OpenAI-compatible HTTP/1.1 or HTTPS (optionally mTLS) `/v1/chat/completions` endpoint.
+    OpenAiHttp {
+        /// Base URL (e.g. `https://worker-riscv64.example:8443/v1` or `http://127.0.0.1:8080/v1`).
+        url: String,
+        /// Model identifier sent in the JSON request body.
+        #[serde(default = "default_openai_model")]
+        model_id: String,
+        /// Optional mTLS client PEM paths for `https://` endpoints.
+        #[serde(default)]
+        tls: TlsClientPaths,
+    },
+    /// Warm remote `jero-engine --rpc-listen` peer accessed via `--distributed --remote-full`.
+    JeroRpc {
+        /// Remote `host:port` RPC endpoint.
+        peer_addr: String,
+        /// Local model file matching the remote peer's architecture and vocabulary.
+        local_model_path: PathBuf,
+        /// Local coordinator cluster label.
+        #[serde(default = "default_cluster")]
+        cluster: String,
+        /// Context window capacity passed to the coordinator.
+        #[serde(default = "default_n_ctx")]
+        n_ctx: usize,
+        /// Mutual TLS client PEM paths (required for non-loopback peers).
+        #[serde(default)]
+        tls: TlsClientPaths,
+        /// Permits plaintext RPC strictly on loopback addresses.
+        #[serde(default)]
+        insecure_loopback: bool,
+    },
+}
+
+/// Remote inference peer configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemotePeerConfig {
+    /// Transport configuration for the remote peer.
+    pub transport: RemoteTransport,
+    /// Human-readable hardware description reported in `fleet_status`.
+    #[serde(default = "default_remote_label")]
+    pub hardware_label: String,
+    /// Task roles routed to the remote peer when reachable.
+    #[serde(default)]
+    pub roles: Vec<TaskKind>,
+    /// TCP connect / probe timeout in milliseconds.
+    #[serde(default = "default_connect_timeout_ms")]
+    pub connect_timeout_ms: u64,
+    /// Full inference request timeout in milliseconds.
+    #[serde(default = "default_request_timeout_ms")]
+    pub request_timeout_ms: u64,
+}
+
+/// Optional distributed layer-split pipeline configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DistributedPipelineProfile {
+    /// Remote `host:port` RPC endpoint hosting shard `layer_split..total_layers`.
+    pub peer_addr: String,
+    /// Shared model weights path on the local coordinator.
+    pub model_path: PathBuf,
+    /// Layer index where local shard ends and remote shard starts.
+    pub layer_split: usize,
+    /// Context window capacity.
+    #[serde(default = "default_n_ctx")]
+    pub n_ctx: usize,
+    /// Local coordinator cluster label.
+    #[serde(default = "default_cluster")]
+    pub cluster: String,
+    /// Mutual TLS client PEM paths (required for non-loopback peers).
+    #[serde(default)]
+    pub tls: TlsClientPaths,
+    /// Permits plaintext RPC strictly on loopback addresses.
+    #[serde(default)]
+    pub insecure_loopback: bool,
+}
+
+/// Complete configuration for [`FleetRouter`], loaded from `JERO_MCP_CONFIG` plus env overrides.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct McpRouterConfig {
+    /// Path to `jero-engine` executable.
+    pub engine_bin: PathBuf,
+    /// Anti-thrashing residency rules.
+    pub residency: ResidencyConfig,
+    /// Local model profiles supervised on demand.
+    pub local_models: Vec<LocalModelProfile>,
+    /// Optional pre-running local `OpenAI` base URL (useful for external daemons and tests).
+    pub local_openai_url: Option<String>,
+    /// Optional model identifier sent to `local_openai_url`.
+    pub local_openai_model: Option<String>,
+    /// Optional remote inference peer.
+    pub remote_peer: Option<RemotePeerConfig>,
+    /// Optional multi-host layer-split pipeline profile.
+    pub distributed_pipeline: Option<DistributedPipelineProfile>,
+    /// Maximum input characters per map-reduce chunk.
+    #[serde(default = "default_max_chunk_chars")]
+    pub max_chunk_chars: usize,
+    /// Timeout waiting for a newly spawned warm local `jero-engine` to print its listen URL.
+    #[serde(default = "default_warm_startup_timeout_ms")]
+    pub warm_startup_timeout_ms: u64,
+    /// Default completion token cap when omitted by the tool call.
+    #[serde(default = "default_max_tokens")]
+    pub default_max_tokens: usize,
+}
+
+impl Default for McpRouterConfig {
+    fn default() -> Self {
+        Self {
+            engine_bin: default_engine_bin(),
+            residency: ResidencyConfig::default(),
+            local_models: Vec::new(),
+            local_openai_url: None,
+            local_openai_model: None,
+            remote_peer: None,
+            distributed_pipeline: None,
+            max_chunk_chars: DEFAULT_MAX_CHUNK_CHARS,
+            warm_startup_timeout_ms: DEFAULT_WARM_STARTUP_TIMEOUT_MS,
+            default_max_tokens: DEFAULT_MAX_TOKENS,
+        }
+    }
+}
+
+fn default_engine_bin() -> PathBuf {
+    if let Some(home) = std::env::var_os("HOME") {
+        let candidate = PathBuf::from(home).join(".local/bin/jero-engine");
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    PathBuf::from("jero-engine")
+}
+
+impl McpRouterConfig {
+    /// Loads router config from `JERO_MCP_CONFIG` (JSON file) if set, then applies env overrides.
+    ///
+    /// # Errors
+    /// Returns a descriptive error string if the config file cannot be read or parsed, or if an
+    /// environment override contains an invalid value.
+    pub fn from_env() -> Result<Self, String> {
+        let mut cfg = if let Ok(path) = std::env::var("JERO_MCP_CONFIG")
+            && !path.trim().is_empty()
+        {
+            let content = std::fs::read_to_string(path.trim())
+                .map_err(|e| format!("failed to read JERO_MCP_CONFIG `{}`: {e}", path.trim()))?;
+            serde_json::from_str::<Self>(&content)
+                .map_err(|e| format!("failed to parse JERO_MCP_CONFIG `{}`: {e}", path.trim()))?
+        } else {
+            Self::default()
+        };
+
+        if let Ok(bin) = std::env::var("JERO_MCP_ENGINE_BIN")
+            && !bin.trim().is_empty()
+        {
+            cfg.engine_bin = PathBuf::from(bin.trim());
+        }
+        if let Ok(pol) = std::env::var("JERO_MCP_RESIDENCY_POLICY")
+            && !pol.trim().is_empty()
+        {
+            cfg.residency.policy = ResidencyPolicy::parse(&pol).ok_or_else(|| {
+                format!(
+                    "invalid JERO_MCP_RESIDENCY_POLICY `{pol}` (expected dual_host_split, single_pinned, or bounded_lru)"
+                )
+            })?;
+        }
+        if let Ok(model) = std::env::var("JERO_MCP_MODEL")
+            && !model.trim().is_empty()
+        {
+            let cluster = std::env::var("JERO_MCP_CLUSTER")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(default_cluster);
+            let n_ctx = std::env::var("JERO_MCP_N_CTX")
+                .ok()
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .filter(|&v| v > 0)
+                .unwrap_or_else(default_n_ctx);
+            cfg.local_models.insert(
+                0,
+                LocalModelProfile {
+                    alias: "env-default".to_owned(),
+                    model_path: PathBuf::from(model.trim()),
+                    cluster,
+                    threads: None,
+                    n_ctx,
+                    roles: vec![
+                        TaskKind::LogTriage,
+                        TaskKind::FastSummary,
+                        TaskKind::CodeExplain,
+                    ],
+                    pinned_default: true,
+                },
+            );
+        }
+        if let Ok(remote_url) = std::env::var("JERO_MCP_REMOTE_URL")
+            && !remote_url.trim().is_empty()
+        {
+            let tls = TlsClientPaths {
+                ca_path: env_path("JERO_MCP_TLS_CA"),
+                cert_path: env_path("JERO_MCP_TLS_CERT"),
+                key_path: env_path("JERO_MCP_TLS_KEY"),
+                server_name: env_string("JERO_MCP_TLS_SERVER_NAME"),
+            };
+            let model_id = env_string("JERO_MCP_REMOTE_MODEL").unwrap_or_else(default_openai_model);
+            cfg.remote_peer = Some(RemotePeerConfig {
+                transport: RemoteTransport::OpenAiHttp {
+                    url: remote_url.trim().to_owned(),
+                    model_id,
+                    tls,
+                },
+                hardware_label: env_string("JERO_MCP_REMOTE_LABEL")
+                    .unwrap_or_else(default_remote_label),
+                roles: vec![TaskKind::DeepReasoning, TaskKind::PrDraft],
+                connect_timeout_ms: DEFAULT_CONNECT_TIMEOUT_MS,
+                request_timeout_ms: DEFAULT_REQUEST_TIMEOUT_MS,
+            });
+        }
+        Ok(cfg)
+    }
+}
+
+fn env_string(key: &str) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+fn env_path(key: &str) -> Option<PathBuf> {
+    env_string(key).map(PathBuf::from)
+}
+
+/// Request dispatched through [`FleetRouter::assist`].
+#[derive(Debug, Clone)]
+pub struct AssistRequest<'a> {
+    /// Requested task kind (`Auto` classifies from `instruction` and `input`).
+    pub task_kind: TaskKind,
+    /// User/agent instruction guiding the response.
+    pub instruction: &'a str,
+    /// Input text (already loaded from `path` or inline `text`).
+    pub input: &'a str,
+    /// Optional host preference: `"auto"`, `"local"`, `"remote"`, or `"distributed"`.
+    pub prefer_host: Option<&'a str>,
+    /// Maximum tokens requested from the selected backend.
+    pub max_tokens: usize,
+}
+
+/// Structured outcome from [`FleetRouter::assist`].
+#[derive(Debug, Clone)]
+pub struct AssistOutcome {
+    /// Compact response text returned to the caller.
+    pub text: String,
+    /// Effective classified task kind.
+    pub task_kind: TaskKind,
+    /// Backend that produced the response (`local:<alias>`, `remote:<label>`, `distributed:<peer>`).
+    pub backend: String,
+    /// Whether `input` was deterministically log-compressed prior to inference.
+    pub precompressed: bool,
+    /// Number of map-reduce chunks evaluated (`1` when single-shot).
+    pub chunks_processed: usize,
+    /// Whether the request fell back from an unreachable remote peer to the local host.
+    pub fell_back_to_local: bool,
+    /// Elapsed wall-clock time in milliseconds.
+    pub latency_ms: f64,
+    /// Input/output byte and token-estimate savings relative to the raw input.
+    pub stats: TokenStats,
+}
+
+/// Persistent counters exported by [`FleetRouter::fleet_status`].
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct RouterCounters {
+    /// Number of local model swaps performed.
+    pub model_swaps: u64,
+    /// Number of requested local swaps blocked by anti-thrashing policy.
+    pub thrash_prevented: u64,
+    /// Completed local inference calls.
+    pub local_calls: u64,
+    /// Completed remote inference calls.
+    pub remote_calls: u64,
+    /// Completed distributed layer-split pipeline calls.
+    pub distributed_calls: u64,
+    /// Count of remote failures that fell back cleanly to the resident local host.
+    pub remote_fallbacks: u64,
+    /// Cumulative local latency (ms).
+    pub local_latency_ms_total: f64,
+    /// Cumulative remote latency (ms).
+    pub remote_latency_ms_total: f64,
+}
+
+struct ManagedLocalEngine {
+    alias: String,
+    model_path: PathBuf,
+    base_url: String,
+    model_id: String,
+    child: Child,
+    started_at: Instant,
+    last_used: Instant,
+}
+
+impl ManagedLocalEngine {
+    fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    fn shutdown(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for ManagedLocalEngine {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+/// Stateful multi-host router supervising at most one warm local `jero-engine` process.
+pub struct FleetRouter {
+    config: McpRouterConfig,
+    active_local: Option<ManagedLocalEngine>,
+    last_swap: Option<Instant>,
+    ledger: TokenLedger,
+    counters: RouterCounters,
+}
+
+impl std::fmt::Debug for FleetRouter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FleetRouter")
+            .field("policy", &self.config.residency.policy)
+            .field(
+                "active_local",
+                &self.active_local.as_ref().map(|e| &e.alias),
+            )
+            .field("counters", &self.counters)
+            .finish_non_exhaustive()
+    }
+}
+
+impl FleetRouter {
+    /// Constructs a new router without eagerly loading any model weights.
+    #[must_use]
+    pub fn new(config: McpRouterConfig) -> Self {
+        Self {
+            config,
+            active_local: None,
+            last_swap: None,
+            ledger: TokenLedger::default(),
+            counters: RouterCounters::default(),
+        }
+    }
+
+    /// Returns a reference to the cumulative [`TokenLedger`].
+    #[must_use]
+    pub const fn ledger(&self) -> &TokenLedger {
+        &self.ledger
+    }
+
+    /// Records a deterministic tool's accounting stats (`compress_log`, `grep_context`).
+    pub fn record_tool_stats(&mut self, tool: &str, stats: TokenStats) {
+        self.ledger.record(tool, stats);
+    }
+
+    /// Returns current anti-thrashing and routing counters.
+    #[must_use]
+    pub const fn counters(&self) -> &RouterCounters {
+        &self.counters
+    }
+
+    /// Classifies `task_kind` when [`TaskKind::Auto`] is supplied.
+    #[must_use]
+    pub fn classify_task(task_kind: TaskKind, instruction: &str, input: &str) -> TaskKind {
+        if task_kind != TaskKind::Auto {
+            return task_kind;
+        }
+        let lower_inst = instruction.to_ascii_lowercase();
+        if contains_any(
+            &lower_inst,
+            &["distributed", "layer-split", "layer split", "pipeline"],
+        ) {
+            return TaskKind::DistributedPipeline;
+        }
+        if contains_any(
+            &lower_inst,
+            &[
+                "root cause",
+                "architecture",
+                "audit",
+                "security",
+                "tradeoff",
+                "trade-off",
+                "proof",
+                "deep",
+                "analyze why",
+                "design",
+            ],
+        ) {
+            return TaskKind::DeepReasoning;
+        }
+        if contains_any(
+            &lower_inst,
+            &["pull request", "pr description", "changelog", "commit msg"],
+        ) {
+            return TaskKind::PrDraft;
+        }
+        if contains_any(
+            &lower_inst,
+            &["explain", "diff", "function", "rust", "refactor", "code"],
+        ) {
+            return TaskKind::CodeExplain;
+        }
+        if looks_like_log(input)
+            || contains_any(
+                &lower_inst,
+                &["log", "error", "warning", "clippy", "test", "failure"],
+            )
+        {
+            return TaskKind::LogTriage;
+        }
+        TaskKind::FastSummary
+    }
+
+    /// Routes an assistance or summarization request across local and remote hosts.
+    ///
+    /// # Errors
+    /// Returns a descriptive error string when no configured host can fulfill the request.
+    pub fn assist(
+        &mut self,
+        tool_name: &str,
+        req: &AssistRequest<'_>,
+    ) -> Result<AssistOutcome, String> {
+        let start = Instant::now();
+        self.reap_idle_local();
+
+        let effective_kind = Self::classify_task(req.task_kind, req.instruction, req.input);
+        let precompressed = looks_like_log(req.input);
+        let digested_input = if precompressed {
+            compress_log(req.input, CompressOptions::default()).text
+        } else {
+            req.input.to_owned()
+        };
+        let max_tokens = if req.max_tokens == 0 {
+            self.config.default_max_tokens
+        } else {
+            req.max_tokens.min(2048)
+        };
+        let prefer = req
+            .prefer_host
+            .map(str::trim)
+            .map_or_else(|| "auto".to_owned(), str::to_ascii_lowercase);
+
+        let (raw_text, backend, chunks_processed, fell_back_to_local) = self.dispatch_with_policy(
+            effective_kind,
+            &prefer,
+            req.instruction,
+            &digested_input,
+            max_tokens,
+        )?;
+
+        let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
+        let stats = TokenStats::from_texts(req.input, &raw_text);
+        self.ledger.record(tool_name, stats);
+
+        Ok(AssistOutcome {
+            text: raw_text,
+            task_kind: effective_kind,
+            backend,
+            precompressed,
+            chunks_processed,
+            fell_back_to_local,
+            latency_ms,
+            stats,
+        })
+    }
+
+    /// Builds a JSON status snapshot including residency state, remote reachability, and token ledger.
+    pub fn fleet_status(&mut self, probe_remote: bool) -> Value {
+        self.reap_idle_local();
+        let active_local = self.active_local.as_mut().map(|eng| {
+            json!({
+                "alias": eng.alias,
+                "model_path": eng.model_path,
+                "pid": eng.child.id(),
+                "alive": eng.is_alive(),
+                "uptime_secs": eng.started_at.elapsed().as_secs(),
+                "idle_secs": eng.last_used.elapsed().as_secs(),
+                "base_url": eng.base_url,
+            })
+        });
+
+        let remote_status = self.config.remote_peer.as_ref().map(|peer| {
+            let (reachable, probe_latency_ms, probe_error) = if probe_remote {
+                match probe_remote_peer(peer) {
+                    Ok(ms) => (Some(true), Some(ms), None),
+                    Err(e) => (Some(false), None, Some(e)),
+                }
+            } else {
+                (None, None, None)
+            };
+            let endpoint = match &peer.transport {
+                RemoteTransport::OpenAiHttp { url, .. } => url.clone(),
+                RemoteTransport::JeroRpc { peer_addr, .. } => format!("rpc://{peer_addr}"),
+            };
+            json!({
+                "hardware_label": peer.hardware_label,
+                "endpoint": endpoint,
+                "roles": peer.roles.iter().map(|r| r.as_str()).collect::<Vec<_>>(),
+                "reachable": reachable,
+                "probe_latency_ms": probe_latency_ms,
+                "probe_error": probe_error,
+            })
+        });
+
+        let total = self.ledger.total();
+        json!({
+            "residency_policy": self.config.residency.policy.as_str(),
+            "max_local_resident_models": self.config.residency.max_local_resident_models,
+            "min_swap_interval_secs": self.config.residency.min_swap_interval_secs,
+            "min_free_ram_mib": self.config.residency.min_free_ram_mib,
+            "available_ram_mib": available_ram_mib(),
+            "local_openai_url": self.config.local_openai_url,
+            "local_models_configured": self.config.local_models.iter().map(|m| json!({
+                "alias": m.alias,
+                "cluster": m.cluster,
+                "n_ctx": m.n_ctx,
+                "pinned_default": m.pinned_default,
+                "roles": m.roles.iter().map(|r| r.as_str()).collect::<Vec<_>>(),
+            })).collect::<Vec<_>>(),
+            "active_local": active_local,
+            "remote_peer": remote_status,
+            "distributed_pipeline_configured": self.config.distributed_pipeline.is_some(),
+            "counters": self.counters,
+            "token_ledger": {
+                "calls": total.calls,
+                "input_bytes": total.input_bytes,
+                "output_bytes": total.output_bytes,
+                "est_input_tokens": total.est_input_tokens,
+                "est_output_tokens": total.est_output_tokens,
+                "est_saved_tokens": total.est_input_tokens.saturating_sub(total.est_output_tokens),
+                "report": self.ledger.render(),
+            }
+        })
+    }
+
+    fn dispatch_with_policy(
+        &mut self,
+        task_kind: TaskKind,
+        prefer_host: &str,
+        instruction: &str,
+        input: &str,
+        max_tokens: usize,
+    ) -> Result<(String, String, usize, bool), String> {
+        let prompt = build_prompt(task_kind, instruction, input);
+        let chunks = split_chunks(input, self.config.max_chunk_chars.max(512));
+
+        // Explicit distributed pipeline route.
+        if (prefer_host == "distributed" || task_kind == TaskKind::DistributedPipeline)
+            && let Some(dist) = self.config.distributed_pipeline.clone()
+        {
+            let t0 = Instant::now();
+            match run_distributed_pipeline_prompt(
+                &self.config.engine_bin,
+                &dist,
+                &prompt,
+                max_tokens,
+            ) {
+                Ok(text) => {
+                    self.counters.distributed_calls =
+                        self.counters.distributed_calls.saturating_add(1);
+                    self.counters.remote_latency_ms_total += t0.elapsed().as_secs_f64() * 1000.0;
+                    return Ok((text, format!("distributed:{}", dist.peer_addr), 1, false));
+                }
+                Err(e) => {
+                    self.counters.remote_fallbacks =
+                        self.counters.remote_fallbacks.saturating_add(1);
+                    eprintln!(
+                        "[jero-mcp] distributed pipeline unavailable, falling back locally: {e}"
+                    );
+                }
+            }
+        }
+
+        let want_remote = self.should_try_remote(task_kind, prefer_host);
+        if want_remote && let Some(peer) = self.config.remote_peer.clone() {
+            let t0 = Instant::now();
+            match self.invoke_remote_map_reduce(&peer, task_kind, instruction, &chunks, max_tokens)
+            {
+                Ok((text, n_chunks)) => {
+                    self.counters.remote_calls = self.counters.remote_calls.saturating_add(1);
+                    self.counters.remote_latency_ms_total += t0.elapsed().as_secs_f64() * 1000.0;
+                    return Ok((
+                        text,
+                        format!("remote:{}", peer.hardware_label),
+                        n_chunks,
+                        false,
+                    ));
+                }
+                Err(e) => {
+                    self.counters.remote_fallbacks =
+                        self.counters.remote_fallbacks.saturating_add(1);
+                    eprintln!(
+                        "[jero-mcp] remote peer `{}` unavailable, falling back to local: {e}",
+                        peer.hardware_label
+                    );
+                    let (text, backend, n_chunks) =
+                        self.invoke_local_map_reduce(task_kind, instruction, &chunks, max_tokens)?;
+                    return Ok((text, backend, n_chunks, true));
+                }
+            }
+        }
+
+        let (text, backend, n_chunks) =
+            self.invoke_local_map_reduce(task_kind, instruction, &chunks, max_tokens)?;
+        Ok((text, backend, n_chunks, false))
+    }
+
+    fn should_try_remote(&self, task_kind: TaskKind, prefer_host: &str) -> bool {
+        if self.config.remote_peer.is_none() || prefer_host == "local" {
+            return false;
+        }
+        if prefer_host == "remote" {
+            return true;
+        }
+        let Some(peer) = &self.config.remote_peer else {
+            return false;
+        };
+        if peer.roles.is_empty() {
+            matches!(task_kind, TaskKind::DeepReasoning | TaskKind::PrDraft)
+        } else {
+            peer.roles.contains(&task_kind)
+        }
+    }
+
+    fn invoke_remote_map_reduce(
+        &self,
+        peer: &RemotePeerConfig,
+        task_kind: TaskKind,
+        instruction: &str,
+        chunks: &[String],
+        max_tokens: usize,
+    ) -> Result<(String, usize), String> {
+        if chunks.len() <= 1 {
+            let prompt = build_prompt(
+                task_kind,
+                instruction,
+                chunks.first().map_or("", String::as_str),
+            );
+            let reply = call_remote_peer(&self.config.engine_bin, peer, &prompt, max_tokens)?;
+            return Ok((reply, 1));
+        }
+        let mut partials = Vec::with_capacity(chunks.len());
+        for (idx, chunk) in chunks.iter().enumerate() {
+            let p = format!(
+                "Part {}/{}. Summarize key facts relevant to: {instruction}\n\n{chunk}",
+                idx + 1,
+                chunks.len()
+            );
+            partials.push(call_remote_peer(
+                &self.config.engine_bin,
+                peer,
+                &p,
+                max_tokens.min(192),
+            )?);
+        }
+        let combined = partials.join("\n---\n");
+        let final_prompt = build_prompt(task_kind, instruction, &combined);
+        let reply = call_remote_peer(&self.config.engine_bin, peer, &final_prompt, max_tokens)?;
+        Ok((reply, chunks.len()))
+    }
+
+    fn invoke_local_map_reduce(
+        &mut self,
+        task_kind: TaskKind,
+        instruction: &str,
+        chunks: &[String],
+        max_tokens: usize,
+    ) -> Result<(String, String, usize), String> {
+        let t0 = Instant::now();
+        let (base_url, model_id, backend_label) = self.ensure_local_endpoint(task_kind)?;
+        let timeout = Duration::from_millis(DEFAULT_REQUEST_TIMEOUT_MS);
+        let connect_timeout = Duration::from_millis(DEFAULT_CONNECT_TIMEOUT_MS);
+
+        let reply = if chunks.len() <= 1 {
+            let prompt = build_prompt(
+                task_kind,
+                instruction,
+                chunks.first().map_or("", String::as_str),
+            );
+            call_openai_http(
+                &base_url,
+                &model_id,
+                &prompt,
+                max_tokens,
+                None,
+                connect_timeout,
+                timeout,
+            )?
+        } else {
+            let mut partials = Vec::with_capacity(chunks.len());
+            for (idx, chunk) in chunks.iter().enumerate() {
+                let p = format!(
+                    "Part {}/{}. Summarize key facts relevant to: {instruction}\n\n{chunk}",
+                    idx + 1,
+                    chunks.len()
+                );
+                partials.push(call_openai_http(
+                    &base_url,
+                    &model_id,
+                    &p,
+                    max_tokens.min(192),
+                    None,
+                    connect_timeout,
+                    timeout,
+                )?);
+            }
+            let combined = partials.join("\n---\n");
+            let final_prompt = build_prompt(task_kind, instruction, &combined);
+            call_openai_http(
+                &base_url,
+                &model_id,
+                &final_prompt,
+                max_tokens,
+                None,
+                connect_timeout,
+                timeout,
+            )?
+        };
+        if let Some(eng) = self.active_local.as_mut() {
+            eng.last_used = Instant::now();
+        }
+        self.counters.local_calls = self.counters.local_calls.saturating_add(1);
+        self.counters.local_latency_ms_total += t0.elapsed().as_secs_f64() * 1000.0;
+        Ok((reply, backend_label, chunks.len().max(1)))
+    }
+
+    fn ensure_local_endpoint(
+        &mut self,
+        task_kind: TaskKind,
+    ) -> Result<(String, String, String), String> {
+        if let Some(url) = self.config.local_openai_url.clone() {
+            let model_id = self
+                .config
+                .local_openai_model
+                .clone()
+                .unwrap_or_else(default_openai_model);
+            let desired = self.desired_local_profile_index(task_kind);
+            if let Some(idx) = desired {
+                let alias = &self.config.local_models[idx].alias;
+                let default_idx = self.default_local_profile_index().unwrap_or(0);
+                if idx != default_idx {
+                    self.counters.thrash_prevented =
+                        self.counters.thrash_prevented.saturating_add(1);
+                }
+                return Ok((url, model_id, format!("local:{alias}")));
+            }
+            return Ok((url, model_id, "local:external".to_owned()));
+        }
+
+        if self.config.local_models.is_empty() {
+            return Err("no local model or local_openai_url configured".to_owned());
+        }
+
+        let desired_idx = self.desired_local_profile_index(task_kind).unwrap_or(0);
+        let default_idx = self.default_local_profile_index().unwrap_or(0);
+
+        // Reuse active warm worker when alive.
+        if let Some(active) = self.active_local.as_mut() {
+            if active.is_alive() {
+                let desired_alias = self.config.local_models[desired_idx].alias.clone();
+                if active.alias == desired_alias {
+                    active.last_used = Instant::now();
+                    return Ok((
+                        active.base_url.clone(),
+                        active.model_id.clone(),
+                        format!("local:{}", active.alias),
+                    ));
+                }
+                match self.config.residency.policy {
+                    ResidencyPolicy::DualHostSplit | ResidencyPolicy::SinglePinned => {
+                        self.counters.thrash_prevented =
+                            self.counters.thrash_prevented.saturating_add(1);
+                        active.last_used = Instant::now();
+                        return Ok((
+                            active.base_url.clone(),
+                            active.model_id.clone(),
+                            format!("local:{}", active.alias),
+                        ));
+                    }
+                    ResidencyPolicy::BoundedLru => {
+                        let cooldown_ok = self.last_swap.is_none_or(|t| {
+                            t.elapsed().as_secs() >= self.config.residency.min_swap_interval_secs
+                        });
+                        let ram_ok = available_ram_mib()
+                            .is_none_or(|mib| mib >= self.config.residency.min_free_ram_mib);
+                        if !cooldown_ok || !ram_ok {
+                            self.counters.thrash_prevented =
+                                self.counters.thrash_prevented.saturating_add(1);
+                            active.last_used = Instant::now();
+                            return Ok((
+                                active.base_url.clone(),
+                                active.model_id.clone(),
+                                format!("local:{}", active.alias),
+                            ));
+                        }
+                        // Allowed swap: cleanly terminate prior resident process first.
+                        let old = self.active_local.take();
+                        drop(old);
+                        self.counters.model_swaps = self.counters.model_swaps.saturating_add(1);
+                    }
+                }
+            } else {
+                active.shutdown();
+                self.active_local = None;
+            }
+        }
+
+        let spawn_idx = match self.config.residency.policy {
+            ResidencyPolicy::DualHostSplit | ResidencyPolicy::SinglePinned => default_idx,
+            ResidencyPolicy::BoundedLru => desired_idx,
+        };
+        let profile = self.config.local_models[spawn_idx].clone();
+        let engine = spawn_warm_local_engine(
+            &self.config.engine_bin,
+            &profile,
+            Duration::from_millis(self.config.warm_startup_timeout_ms),
+        )?;
+        self.last_swap = Some(Instant::now());
+        let out = (
+            engine.base_url.clone(),
+            engine.model_id.clone(),
+            format!("local:{}", engine.alias),
+        );
+        self.active_local = Some(engine);
+        Ok(out)
+    }
+
+    fn default_local_profile_index(&self) -> Option<usize> {
+        if self.config.local_models.is_empty() {
+            return None;
+        }
+        self.config
+            .local_models
+            .iter()
+            .position(|m| m.pinned_default)
+            .or(Some(0))
+    }
+
+    fn desired_local_profile_index(&self, task_kind: TaskKind) -> Option<usize> {
+        if self.config.local_models.is_empty() {
+            return None;
+        }
+        self.config
+            .local_models
+            .iter()
+            .position(|m| m.roles.contains(&task_kind))
+            .or_else(|| self.default_local_profile_index())
+    }
+
+    fn reap_idle_local(&mut self) {
+        let idle_limit = self.config.residency.idle_unload_secs;
+        if idle_limit == 0 {
+            return;
+        }
+        if let Some(active) = self.active_local.as_ref()
+            && active.last_used.elapsed().as_secs() >= idle_limit
+        {
+            let old = self.active_local.take();
+            drop(old);
+        }
+    }
+}
+
+fn contains_any(haystack: &str, needles: &[&str]) -> bool {
+    needles.iter().any(|n| haystack.contains(n))
+}
+
+fn build_prompt(task_kind: TaskKind, instruction: &str, input: &str) -> String {
+    let role_prefix = match task_kind {
+        TaskKind::LogTriage => {
+            "Identify root causes, exact file:line spans, and minimal fixes concisely."
+        }
+        TaskKind::FastSummary => {
+            "Provide a concise, factual summary preserving key identifiers and numbers."
+        }
+        TaskKind::CodeExplain => {
+            "Explain the behavior and key invariants concisely in peer-engineering tone."
+        }
+        TaskKind::PrDraft => {
+            "Draft a concise, objective PR summary noting changes and verification."
+        }
+        TaskKind::DeepReasoning => {
+            "Analyze carefully, state invariants and tradeoffs, and give a concise actionable conclusion."
+        }
+        TaskKind::DistributedPipeline => "Analyze and answer concisely.",
+        TaskKind::Auto => "Answer concisely and accurately.",
+    };
+    if input.trim().is_empty() {
+        format!("{role_prefix}\n\nTask: {instruction}")
+    } else {
+        format!("{role_prefix}\n\nTask: {instruction}\n\nContext:\n{input}")
+    }
+}
+
+fn split_chunks(input: &str, max_chars: usize) -> Vec<String> {
+    if input.chars().count() <= max_chars {
+        return vec![input.to_owned()];
+    }
+    let mut chunks = Vec::new();
+    let mut cur = String::new();
+    let mut cur_len = 0_usize;
+    for line in input.lines() {
+        let line_len = line.chars().count() + 1;
+        if !cur.is_empty() && cur_len + line_len > max_chars {
+            chunks.push(std::mem::take(&mut cur));
+            cur_len = 0;
+        }
+        if line_len > max_chars {
+            let mut rem = line;
+            while !rem.is_empty() {
+                let mut split_at = rem.len();
+                for (count, (byte_idx, _)) in rem.char_indices().enumerate() {
+                    if count == max_chars {
+                        split_at = byte_idx;
+                        break;
+                    }
+                }
+                chunks.push(rem[..split_at].to_owned());
+                rem = &rem[split_at..];
+            }
+            continue;
+        }
+        cur.push_str(line);
+        cur.push('\n');
+        cur_len += line_len;
+    }
+    if !cur.is_empty() {
+        chunks.push(cur);
+    }
+    chunks
+}
+
+fn pick_free_loopback_port() -> Result<u16, String> {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .map_err(|e| format!("failed to allocate loopback port: {e}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("failed to query loopback port: {e}"))?
+        .port();
+    drop(listener);
+    Ok(port)
+}
+
+fn spawn_warm_local_engine(
+    engine_bin: &Path,
+    profile: &LocalModelProfile,
+    startup_timeout: Duration,
+) -> Result<ManagedLocalEngine, String> {
+    let port = pick_free_loopback_port()?;
+    let bind_addr = format!("127.0.0.1:{port}");
+    let mut cmd = Command::new(engine_bin);
+    cmd.arg("--standalone")
+        .arg("--serve-openai")
+        .arg(&bind_addr)
+        .arg("--model")
+        .arg(&profile.model_path)
+        .arg("--cluster")
+        .arg(&profile.cluster)
+        .arg("--n-ctx")
+        .arg(profile.n_ctx.to_string())
+        .arg("--no-mlock")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    if let Some(threads) = profile.threads {
+        cmd.arg("--threads").arg(threads.to_string());
+    }
+    let mut child = cmd.spawn().map_err(|e| {
+        format!(
+            "failed to spawn `{}` for model `{}`: {e}",
+            engine_bin.display(),
+            profile.alias
+        )
+    })?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "failed to capture jero-engine stdout".to_owned())?;
+    let (tx, rx) = std::sync::mpsc::channel::<Result<String, String>>();
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            Ok(n) if n > 0 => {
+                if let Some(url) = line.trim().strip_prefix("JERO_OPENAI_LISTEN_URL=") {
+                    let _ = tx.send(Ok(url.to_owned()));
+                } else {
+                    let _ = tx.send(Err(format!(
+                        "unexpected jero-engine startup line: {line:?}"
+                    )));
+                }
+            }
+            Ok(_) => {
+                let _ = tx.send(Err(
+                    "jero-engine exited before printing listen URL".to_owned()
+                ));
+            }
+            Err(e) => {
+                let _ = tx.send(Err(format!("failed reading jero-engine stdout: {e}")));
+            }
+        }
+    });
+    let base_url = match rx.recv_timeout(startup_timeout) {
+        Ok(Ok(url)) => url,
+        Ok(Err(e)) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e);
+        }
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!(
+                "timed out waiting for jero-engine `{}` to listen on {bind_addr}",
+                profile.alias
+            ));
+        }
+    };
+    let model_id = profile
+        .model_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("jero-local-model")
+        .to_owned();
+    let now = Instant::now();
+    Ok(ManagedLocalEngine {
+        alias: profile.alias.clone(),
+        model_path: profile.model_path.clone(),
+        base_url,
+        model_id,
+        child,
+        started_at: now,
+        last_used: now,
+    })
+}
+
+fn call_remote_peer(
+    engine_bin: &Path,
+    peer: &RemotePeerConfig,
+    prompt: &str,
+    max_tokens: usize,
+) -> Result<String, String> {
+    let connect_timeout = Duration::from_millis(peer.connect_timeout_ms.max(100));
+    let request_timeout = Duration::from_millis(peer.request_timeout_ms.max(500));
+    match &peer.transport {
+        RemoteTransport::OpenAiHttp { url, model_id, tls } => {
+            let tls_opt = if url.starts_with("https://") {
+                Some(tls)
+            } else {
+                None
+            };
+            call_openai_http(
+                url,
+                model_id,
+                prompt,
+                max_tokens,
+                tls_opt,
+                connect_timeout,
+                request_timeout,
+            )
+        }
+        RemoteTransport::JeroRpc {
+            peer_addr,
+            local_model_path,
+            cluster,
+            n_ctx,
+            tls,
+            insecure_loopback,
+        } => {
+            let mut cmd = Command::new(engine_bin);
+            cmd.arg("--distributed")
+                .arg("--remote-full")
+                .arg("--peer")
+                .arg(peer_addr)
+                .arg("--model")
+                .arg(local_model_path)
+                .arg("--cluster")
+                .arg(cluster)
+                .arg("--n-ctx")
+                .arg(n_ctx.to_string())
+                .arg("--max-tokens")
+                .arg(max_tokens.to_string())
+                .arg("--prompt")
+                .arg(prompt)
+                .arg("--no-mlock")
+                .arg("--json");
+            append_tls_cli_args(&mut cmd, tls, *insecure_loopback);
+            let output = cmd.output().map_err(|e| {
+                format!(
+                    "failed to execute remote-full `{}`: {e}",
+                    engine_bin.display()
+                )
+            })?;
+            if !output.status.success() {
+                return Err(format!(
+                    "remote-full exited {:?}: {}",
+                    output.status,
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ));
+            }
+            let parsed: Value = serde_json::from_slice(&output.stdout)
+                .map_err(|e| format!("invalid JSON from remote-full: {e}"))?;
+            parsed
+                .get("text")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+                .ok_or_else(|| "remote-full JSON missing `text` field".to_owned())
+        }
+    }
+}
+
+fn run_distributed_pipeline_prompt(
+    engine_bin: &Path,
+    dist: &DistributedPipelineProfile,
+    prompt: &str,
+    max_tokens: usize,
+) -> Result<String, String> {
+    let mut cmd = Command::new(engine_bin);
+    cmd.arg("--distributed")
+        .arg("--peer")
+        .arg(&dist.peer_addr)
+        .arg("--layer-split")
+        .arg(dist.layer_split.to_string())
+        .arg("--model")
+        .arg(&dist.model_path)
+        .arg("--cluster")
+        .arg(&dist.cluster)
+        .arg("--n-ctx")
+        .arg(dist.n_ctx.to_string())
+        .arg("--max-tokens")
+        .arg(max_tokens.to_string())
+        .arg("--prompt")
+        .arg(prompt)
+        .arg("--no-mlock")
+        .arg("--json");
+    append_tls_cli_args(&mut cmd, &dist.tls, dist.insecure_loopback);
+    let output = cmd.output().map_err(|e| {
+        format!(
+            "failed to execute distributed `{}`: {e}",
+            engine_bin.display()
+        )
+    })?;
+    if !output.status.success() {
+        return Err(format!(
+            "distributed pipeline exited {:?}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let parsed: Value = serde_json::from_slice(&output.stdout)
+        .map_err(|e| format!("invalid JSON from distributed pipeline: {e}"))?;
+    parsed
+        .get("text")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| "distributed pipeline JSON missing `text` field".to_owned())
+}
+
+fn append_tls_cli_args(cmd: &mut Command, tls: &TlsClientPaths, insecure_loopback: bool) {
+    if insecure_loopback {
+        cmd.arg("--insecure-loopback");
+        return;
+    }
+    if let Some(ca) = &tls.ca_path {
+        cmd.arg("--tls-ca").arg(ca);
+    }
+    if let Some(cert) = &tls.cert_path {
+        cmd.arg("--tls-cert").arg(cert);
+    }
+    if let Some(key) = &tls.key_path {
+        cmd.arg("--tls-key").arg(key);
+    }
+    if let Some(sni) = &tls.server_name {
+        cmd.arg("--tls-server-name").arg(sni);
+    }
+}
+
+fn probe_remote_peer(peer: &RemotePeerConfig) -> Result<f64, String> {
+    let connect_timeout = Duration::from_millis(peer.connect_timeout_ms.max(100));
+    let t0 = Instant::now();
+    let (host, port) = match &peer.transport {
+        RemoteTransport::OpenAiHttp { url, .. } => {
+            let parsed = parse_http_url(url)?;
+            (parsed.host, parsed.port)
+        }
+        RemoteTransport::JeroRpc { peer_addr, .. } => split_host_port(peer_addr)?,
+    };
+    let addr = resolve_first_addr(&host, port)?;
+    let _stream = TcpStream::connect_timeout(&addr, connect_timeout)
+        .map_err(|e| format!("connect {host}:{port} failed: {e}"))?;
+    Ok(t0.elapsed().as_secs_f64() * 1000.0)
+}
+
+#[derive(Debug)]
+struct ParsedUrl {
+    https: bool,
+    host: String,
+    port: u16,
+    base_path: String,
+}
+
+fn parse_http_url(raw: &str) -> Result<ParsedUrl, String> {
+    let (https, rest) = if let Some(s) = raw.strip_prefix("https://") {
+        (true, s)
+    } else if let Some(s) = raw.strip_prefix("http://") {
+        (false, s)
+    } else {
+        return Err(format!(
+            "unsupported URL scheme in `{raw}` (expected http:// or https://)"
+        ));
+    };
+    let (authority, path_part) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    let (host, port) = if authority.contains(':') {
+        split_host_port(authority)?
+    } else {
+        (authority.to_owned(), if https { 443 } else { 80 })
+    };
+    Ok(ParsedUrl {
+        https,
+        host,
+        port,
+        base_path: path_part.trim_end_matches('/').to_owned(),
+    })
+}
+
+fn split_host_port(raw: &str) -> Result<(String, u16), String> {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let (ip, after) = rest
+            .split_once("]:")
+            .ok_or_else(|| format!("invalid IPv6 host:port `{raw}`"))?;
+        let port = after
+            .parse::<u16>()
+            .map_err(|e| format!("invalid port in `{raw}`: {e}"))?;
+        return Ok((ip.to_owned(), port));
+    }
+    let (host, port_s) = trimmed
+        .rsplit_once(':')
+        .ok_or_else(|| format!("expected host:port, got `{raw}`"))?;
+    let port = port_s
+        .parse::<u16>()
+        .map_err(|e| format!("invalid port in `{raw}`: {e}"))?;
+    Ok((host.to_owned(), port))
+}
+
+fn resolve_first_addr(host: &str, port: u16) -> Result<SocketAddr, String> {
+    (host, port)
+        .to_socket_addrs()
+        .map_err(|e| format!("failed to resolve `{host}:{port}`: {e}"))?
+        .next()
+        .ok_or_else(|| format!("no socket address found for `{host}:{port}`"))
+}
+
+fn load_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>, String> {
+    let file = File::open(path)
+        .map_err(|e| format!("failed to open TLS cert `{}`: {e}", path.display()))?;
+    let mut reader = BufReader::new(file);
+    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut reader)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("failed to parse TLS cert `{}`: {e}", path.display()))?;
+    if certs.is_empty() {
+        return Err(format!("no PEM certificates found in `{}`", path.display()));
+    }
+    Ok(certs)
+}
+
+fn load_private_key(path: &Path) -> Result<PrivateKeyDer<'static>, String> {
+    let file = File::open(path)
+        .map_err(|e| format!("failed to open TLS key `{}`: {e}", path.display()))?;
+    let mut reader = BufReader::new(file);
+    rustls_pemfile::private_key(&mut reader)
+        .map_err(|e| format!("failed to parse TLS key `{}`: {e}", path.display()))?
+        .ok_or_else(|| format!("no PEM private key found in `{}`", path.display()))
+}
+
+fn build_tls_client_config(tls: &TlsClientPaths) -> Result<Arc<ClientConfig>, String> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut roots = RootCertStore::empty();
+    let ca_path = tls
+        .ca_path
+        .as_deref()
+        .ok_or_else(|| "HTTPS remote peer requires tls.ca_path".to_owned())?;
+    for cert in load_certs(ca_path)? {
+        roots
+            .add(cert)
+            .map_err(|e| format!("invalid CA cert `{}`: {e}", ca_path.display()))?;
+    }
+    let builder = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("failed to set TLS protocol versions: {e}"))?
+        .with_root_certificates(roots);
+    let config =
+        if let (Some(cert_p), Some(key_p)) = (tls.cert_path.as_deref(), tls.key_path.as_deref()) {
+            let certs = load_certs(cert_p)?;
+            let key = load_private_key(key_p)?;
+            builder
+                .with_client_auth_cert(certs, key)
+                .map_err(|e| format!("invalid client cert/key pair: {e}"))?
+        } else {
+            builder.with_no_client_auth()
+        };
+    Ok(Arc::new(config))
+}
+
+fn call_openai_http(
+    base_url: &str,
+    model_id: &str,
+    prompt: &str,
+    max_tokens: usize,
+    tls: Option<&TlsClientPaths>,
+    connect_timeout: Duration,
+    request_timeout: Duration,
+) -> Result<String, String> {
+    let parsed = parse_http_url(base_url)?;
+    let addr = resolve_first_addr(&parsed.host, parsed.port)?;
+    let tcp = TcpStream::connect_timeout(&addr, connect_timeout)
+        .map_err(|e| format!("HTTP connect `{}:{}` failed: {e}", parsed.host, parsed.port))?;
+    let _ = tcp.set_read_timeout(Some(request_timeout));
+    let _ = tcp.set_write_timeout(Some(request_timeout));
+    let _ = tcp.set_nodelay(true);
+
+    let path = if parsed.base_path.ends_with("/chat/completions") {
+        parsed.base_path.clone()
+    } else if parsed.base_path.ends_with("/v1") {
+        format!("{}/chat/completions", parsed.base_path)
+    } else {
+        format!("{}/v1/chat/completions", parsed.base_path)
+    };
+    let body = json!({
+        "model": model_id,
+        "messages": [{"role": "user", "content": prompt}],
+        "max_tokens": max_tokens,
+        "stream": false,
+    })
+    .to_string();
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: {}:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        parsed.host,
+        parsed.port,
+        body.len()
+    );
+
+    let raw_resp = if parsed.https {
+        let tls_paths = tls.ok_or_else(|| "missing TLS settings for HTTPS endpoint".to_owned())?;
+        let client_cfg = build_tls_client_config(tls_paths)?;
+        let sni = tls_paths
+            .server_name
+            .as_deref()
+            .unwrap_or(&parsed.host)
+            .to_owned();
+        let server_name =
+            ServerName::try_from(sni).map_err(|e| format!("invalid TLS server name: {e}"))?;
+        let conn = ClientConnection::new(client_cfg, server_name)
+            .map_err(|e| format!("TLS client init failed: {e}"))?;
+        let mut stream = StreamOwned::new(conn, tcp);
+        stream
+            .write_all(req.as_bytes())
+            .map_err(|e| format!("HTTPS write failed: {e}"))?;
+        stream
+            .flush()
+            .map_err(|e| format!("HTTPS flush failed: {e}"))?;
+        read_http_response(&mut stream)?
+    } else {
+        let mut tcp = tcp;
+        tcp.write_all(req.as_bytes())
+            .map_err(|e| format!("HTTP write failed: {e}"))?;
+        tcp.flush().map_err(|e| format!("HTTP flush failed: {e}"))?;
+        read_http_response(&mut tcp)?
+    };
+
+    let (status_code, resp_body) = raw_resp;
+    if !(200..300).contains(&status_code) {
+        return Err(format!(
+            "HTTP {status_code} from `{base_url}`: {}",
+            String::from_utf8_lossy(&resp_body).trim()
+        ));
+    }
+    let val: Value = serde_json::from_slice(&resp_body)
+        .map_err(|e| format!("invalid JSON response from `{base_url}`: {e}"))?;
+    val.pointer("/choices/0/message/content")
+        .and_then(Value::as_str)
+        .or_else(|| val.pointer("/choices/0/text").and_then(Value::as_str))
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| format!("OpenAI response missing choices[0].message.content: {val}"))
+}
+
+fn read_http_response<R: Read>(stream: &mut R) -> Result<(u16, Vec<u8>), String> {
+    let mut buf = Vec::new();
+    let mut chunk = [0_u8; 4096];
+    let mut header_end: Option<usize> = None;
+    let mut content_length: Option<usize> = None;
+    let mut chunked = false;
+    let max_total = MAX_HTTP_BODY_BYTES + 65_536;
+
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if header_end.is_none()
+                    && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    let end = pos + 4;
+                    let hdr_str = std::str::from_utf8(&buf[..pos])
+                        .map_err(|_| "non-UTF-8 HTTP response headers".to_owned())?;
+                    for line in hdr_str.split("\r\n").skip(1) {
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                content_length = v.trim().parse::<usize>().ok();
+                            } else if k.trim().eq_ignore_ascii_case("transfer-encoding")
+                                && v.to_ascii_lowercase().contains("chunked")
+                            {
+                                chunked = true;
+                            }
+                        }
+                    }
+                    header_end = Some(end);
+                }
+                if let Some(end) = header_end {
+                    if let Some(cl) = content_length
+                        && buf.len() >= end + cl
+                    {
+                        break;
+                    }
+                    if chunked && buf[end..].windows(5).any(|w| w == b"0\r\n\r\n") {
+                        break;
+                    }
+                }
+                if buf.len() >= max_total {
+                    break;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                if let Some(end) = header_end
+                    && content_length.is_none_or(|cl| buf.len() >= end + cl)
+                {
+                    break;
+                }
+                return Err(format!("failed reading HTTP response: {e}"));
+            }
+            Err(e) => return Err(format!("failed reading HTTP response: {e}")),
+        }
+    }
+
+    let end = header_end
+        .ok_or_else(|| "malformed HTTP response (missing header terminator)".to_owned())?;
+    let header_str = std::str::from_utf8(&buf[..end - 4])
+        .map_err(|_| "non-UTF-8 HTTP response headers".to_owned())?;
+    let status_line = header_str
+        .split("\r\n")
+        .next()
+        .ok_or_else(|| "empty HTTP status line".to_owned())?;
+    let status_code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or_else(|| format!("invalid HTTP status line `{status_line}`"))?;
+    let raw_body = &buf[end..];
+    let body = if chunked {
+        decode_chunked(raw_body)?
+    } else if let Some(cl) = content_length {
+        raw_body[..raw_body.len().min(cl)].to_vec()
+    } else {
+        raw_body.to_vec()
+    };
+    Ok((status_code, body))
+}
+
+fn decode_chunked(raw: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    let mut idx = 0_usize;
+    while idx < raw.len() {
+        let Some(end_rel) = raw[idx..].windows(2).position(|w| w == b"\r\n") else {
+            break;
+        };
+        let len_str = std::str::from_utf8(&raw[idx..idx + end_rel])
+            .map_err(|_| "invalid chunk size encoding".to_owned())?
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let len = usize::from_str_radix(len_str, 16)
+            .map_err(|_| format!("invalid hex chunk size `{len_str}`"))?;
+        idx += end_rel + 2;
+        if len == 0 {
+            break;
+        }
+        if idx + len > raw.len() {
+            return Err("truncated HTTP chunk body".to_owned());
+        }
+        out.extend_from_slice(&raw[idx..idx + len]);
+        idx += len;
+        if raw[idx..].starts_with(b"\r\n") {
+            idx += 2;
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(target_os = "linux")]
+fn available_ram_mib() -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            let kb = rest.split_whitespace().next()?.parse::<u64>().ok()?;
+            return Some(kb / 1024);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn available_ram_mib() -> Option<u64> {
+    let output = Command::new("vm_stat").output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let page_size = text
+        .lines()
+        .next()
+        .and_then(|line| {
+            let idx = line.find("page size of ")?;
+            let after = &line[idx + "page size of ".len()..];
+            after.split_whitespace().next()?.parse::<u64>().ok()
+        })
+        .unwrap_or(16_384);
+    let mut free_pages = 0_u64;
+    for line in text.lines() {
+        let is_avail = line.starts_with("Pages free:")
+            || line.starts_with("Pages inactive:")
+            || line.starts_with("Pages speculative:")
+            || line.starts_with("Pages purgeable:");
+        if is_avail && let Some(val) = line.split(':').nth(1) {
+            let digits: String = val.chars().filter(char::is_ascii_digit).collect();
+            if let Ok(n) = digits.parse::<u64>() {
+                free_pages = free_pages.saturating_add(n);
+            }
+        }
+    }
+    Some(free_pages.saturating_mul(page_size) / (1024 * 1024))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+const fn available_ram_mib() -> Option<u64> {
+    None
+}
+
+/// Returns the set of supported task kind names (for schema generation and tests).
+#[must_use]
+pub fn known_task_kinds() -> HashSet<&'static str> {
+    [
+        "auto",
+        "log_triage",
+        "fast_summary",
+        "code_explain",
+        "pr_draft",
+        "deep_reasoning",
+        "distributed_pipeline",
+    ]
+    .into_iter()
+    .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fmt::Write as _;
+
+    #[test]
+    fn classifies_tasks_deterministically() {
+        assert_eq!(
+            FleetRouter::classify_task(
+                TaskKind::Auto,
+                "Find the root cause of this race",
+                "fn x(){}"
+            ),
+            TaskKind::DeepReasoning
+        );
+        assert_eq!(
+            FleetRouter::classify_task(TaskKind::Auto, "Draft a pull request description", "diff"),
+            TaskKind::PrDraft
+        );
+        assert_eq!(
+            FleetRouter::classify_task(TaskKind::Auto, "Explain this function", "pub fn foo(){}"),
+            TaskKind::CodeExplain
+        );
+        assert_eq!(
+            FleetRouter::classify_task(
+                TaskKind::Auto,
+                "What broke?",
+                "   Compiling a v0.1.0\nerror[E0308]: mismatch\n  --> src/lib.rs:1:1\n"
+            ),
+            TaskKind::LogTriage
+        );
+        assert_eq!(
+            FleetRouter::classify_task(TaskKind::Auto, "Run via distributed layer-split", "hi"),
+            TaskKind::DistributedPipeline
+        );
+    }
+
+    #[test]
+    fn splits_long_inputs_cleanly() {
+        let input = (0..100).fold(String::new(), |mut acc, i| {
+            let _ = writeln!(acc, "line-{i:04}-payload");
+            acc
+        });
+        let chunks = split_chunks(&input, 200);
+        assert!(chunks.len() > 4);
+        for c in &chunks {
+            assert!(c.chars().count() <= 200);
+        }
+    }
+
+    #[test]
+    fn residency_policy_parser_and_url_helpers() {
+        assert_eq!(
+            ResidencyPolicy::parse("dual_host_split"),
+            Some(ResidencyPolicy::DualHostSplit)
+        );
+        assert_eq!(
+            ResidencyPolicy::parse("single-pinned"),
+            Some(ResidencyPolicy::SinglePinned)
+        );
+        assert_eq!(
+            ResidencyPolicy::parse("bounded_lru"),
+            Some(ResidencyPolicy::BoundedLru)
+        );
+        assert_eq!(ResidencyPolicy::parse("invalid"), None);
+        let u = parse_http_url("https://192.0.2.10:8443/v1").expect("parse url");
+        assert!(u.https && u.host == "192.0.2.10" && u.port == 8443 && u.base_path == "/v1");
+    }
+}

@@ -21,7 +21,8 @@ Control plane for the SpacemiT K3 AI platform.
 
 `jero-manager` provides the orchestration layer, session management, content-addressed model store, and external APIs for the SpacemiT K3 platform:
 
-- **Binaries**: `jero-manager` (control-plane daemon) and `jero-manager-gc` (content-addressed model catalog & garbage-collection CLI; Phase 1 alias `k3-store`).
+- **Binaries**: `jero-manager` (control-plane daemon), `jero-manager-gc` (content-addressed model catalog & garbage-collection CLI; Phase 1 alias `k3-store`), and `jero-mcp` (stdio Model Context Protocol server for local log compression and anti-thrashing multi-host inference routing).
+- **MCP Offload (`jero-mcp`)**: Exposes `compress_log`, `grep_context`, `summarize`, `local_assist`, and `fleet_status` over newline-delimited or `Content-Length`-framed JSON-RPC 2.0 on stdio. Configure via `JERO_MCP_CONFIG` (or `JERO_MCP_ENGINE_BIN`, `JERO_MCP_MODEL`, `JERO_MCP_REMOTE_URL`, `JERO_MCP_RESIDENCY_POLICY`) using RFC 5737 / placeholder endpoints (e.g. `https://worker-riscv64.example:8443/v1` or `192.0.2.10:50051`). Residency policies (`dual_host_split` default, `single_pinned`, `bounded_lru`) prevent RAM/swap thrashing across local and remote hosts.
 - **IPC Daemon**: Apache Fory and Apache Arrow IPC serialization over Unix Domain Sockets (UDS) + `memfd` shared memory.
 - **Persistence**: Active in-memory sessions and CAS blob/manifest catalogs backed by DuckDB (`DuckDbPersistenceStore`) for reboot persistence.
 - **Modular WebAPI & Console Endpoints**: OpenAI- and Anthropic-compatible protocol endpoints alongside [`mu-auth`](https://github.com/LMA1980/mu-auth)-gated `/api/mr/v1/status` and `/api/mr/v1/connection` endpoints consumed by [`mu-console`](https://github.com/LMA1980/mu-console).

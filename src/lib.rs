@@ -12,6 +12,7 @@ pub mod error;
 pub mod flight;
 pub mod health;
 pub mod ingestion;
+pub mod mcp;
 pub mod persistence;
 pub mod prefix;
 pub mod prompt;

@@ -20,6 +20,10 @@ path = "src/bin/jero-manager-gc.rs"
 name = "k3-store"
 path = "src/bin/jero-manager-gc.rs"
 
+[[bin]]
+name = "jero-mcp"
+path = "src/bin/jero-mcp.rs"
+
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 missing_debug_implementations = "warn"
