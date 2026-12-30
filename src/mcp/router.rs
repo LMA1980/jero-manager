@@ -736,6 +736,7 @@ impl FleetRouter {
                     .unwrap_or(false)
             }
         });
+        let gen_max_tokens = effective_generation_max_tokens(max_tokens, effective_thinking);
         let prefer = req
             .prefer_host
             .map(str::trim)
@@ -748,7 +749,7 @@ impl FleetRouter {
             effective_thinking,
             req.instruction,
             &digested_input,
-            max_tokens,
+            gen_max_tokens,
         )?;
 
         let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
@@ -1481,6 +1482,17 @@ fn build_user_prompt(instruction: &str, input: &str) -> String {
     } else {
         format!("{instruction}\n\nContext:\n{input}")
     }
+}
+
+/// Computes the backend completion cap, reserving extra reasoning token headroom when
+/// chain-of-thought (`enable_thinking`) is active.
+const fn effective_generation_max_tokens(max_tokens: usize, enable_thinking: bool) -> usize {
+    let raw = if enable_thinking {
+        max_tokens.saturating_add(768)
+    } else {
+        max_tokens
+    };
+    if raw > 2048 { 2048 } else { raw }
 }
 
 /// Computes single-shot vs map-reduce chunks calibrated to the target route's `n_ctx`.
@@ -2509,5 +2521,14 @@ mod tests {
             clean_model_response_for_task("<|think|>hmm<|/think|>ok<turn|>", TaskKind::CodeExplain),
             "ok"
         );
+    }
+
+    #[test]
+    fn thinking_mode_reserves_reasoning_token_headroom() {
+        assert_eq!(effective_generation_max_tokens(256, false), 256);
+        assert_eq!(effective_generation_max_tokens(512, false), 512);
+        assert_eq!(effective_generation_max_tokens(512, true), 1280);
+        assert_eq!(effective_generation_max_tokens(1500, true), 2048);
+        assert_eq!(effective_generation_max_tokens(2048, true), 2048);
     }
 }
