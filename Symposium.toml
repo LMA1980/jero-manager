@@ -40,3 +40,14 @@ source.cargo = "jero-arch-vision"
 [[plugins]]
 depends-on = ["jero-arch-whisper"]
 source.cargo = "jero-arch-whisper"
+
+[[installations]]
+name = "jero-mcp"
+executable = "jero-mcp"
+
+[[mcp_servers]]
+name = "jero-mcp"
+command = "jero-mcp"
+args = []
+env = []
+predicates = ["path_exists(jero-mcp)"]

@@ -542,10 +542,13 @@ impl Drop for ManagedLocalEngine {
     }
 }
 
-/// Stateful multi-host router supervising at most one warm local `jero-engine` process.
+/// Stateful multi-host router supervising warm local `jero-engine` workers plus persistent remote
+/// RPC and distributed pipeline `OpenAI` HTTP bridges.
 pub struct FleetRouter {
     config: McpRouterConfig,
-    active_local: Option<ManagedLocalEngine>,
+    active_locals: Vec<ManagedLocalEngine>,
+    active_remote_bridge: Option<ManagedLocalEngine>,
+    active_distributed_bridge: Option<ManagedLocalEngine>,
     last_swap: Option<Instant>,
     ledger: TokenLedger,
     counters: RouterCounters,
@@ -553,12 +556,14 @@ pub struct FleetRouter {
 
 impl std::fmt::Debug for FleetRouter {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let aliases: Vec<&str> = self
+            .active_locals
+            .iter()
+            .map(|e| e.alias.as_str())
+            .collect();
         f.debug_struct("FleetRouter")
             .field("policy", &self.config.residency.policy)
-            .field(
-                "active_local",
-                &self.active_local.as_ref().map(|e| &e.alias),
-            )
+            .field("active_locals", &aliases)
             .field("counters", &self.counters)
             .finish_non_exhaustive()
     }
@@ -570,7 +575,9 @@ impl FleetRouter {
     pub fn new(config: McpRouterConfig) -> Self {
         Self {
             config,
-            active_local: None,
+            active_locals: Vec::new(),
+            active_remote_bridge: None,
+            active_distributed_bridge: None,
             last_swap: None,
             ledger: TokenLedger::default(),
             counters: RouterCounters::default(),
@@ -685,11 +692,17 @@ impl FleetRouter {
         )?;
 
         let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
-        let stats = TokenStats::from_texts(req.input, &raw_text);
+        let cleaned = clean_model_response(&raw_text);
+        let stats_source = if req.input.is_empty() {
+            req.instruction
+        } else {
+            req.input
+        };
+        let stats = TokenStats::from_texts(stats_source, &cleaned);
         self.ledger.record(tool_name, stats);
 
         Ok(AssistOutcome {
-            text: raw_text,
+            text: cleaned,
             task_kind: effective_kind,
             backend,
             precompressed,
@@ -702,18 +715,32 @@ impl FleetRouter {
 
     /// Builds a JSON status snapshot including residency state, remote reachability, and token ledger.
     pub fn fleet_status(&mut self, probe_remote: bool) -> Value {
+        self.fleet_status_with_warmup(probe_remote, false)
+    }
+
+    /// Builds a JSON status snapshot, optionally pre-warming the pinned default local model worker.
+    pub fn fleet_status_with_warmup(&mut self, probe_remote: bool, warmup: bool) -> Value {
         self.reap_idle_local();
-        let active_local = self.active_local.as_mut().map(|eng| {
-            json!({
-                "alias": eng.alias,
-                "model_path": eng.model_path,
-                "pid": eng.child.id(),
-                "alive": eng.is_alive(),
-                "uptime_secs": eng.started_at.elapsed().as_secs(),
-                "idle_secs": eng.last_used.elapsed().as_secs(),
-                "base_url": eng.base_url,
-            })
-        });
+        let warmup_error = if warmup
+            && self.config.local_openai_url.is_none()
+            && !self.config.local_models.is_empty()
+        {
+            self.ensure_local_endpoint(TaskKind::FastSummary).err()
+        } else {
+            None
+        };
+
+        let active_locals_json: Vec<Value> = self
+            .active_locals
+            .iter_mut()
+            .map(bridge_status_json)
+            .collect();
+        let active_local = active_locals_json.last().cloned();
+        let active_remote_bridge = self.active_remote_bridge.as_mut().map(bridge_status_json);
+        let active_distributed_bridge = self
+            .active_distributed_bridge
+            .as_mut()
+            .map(bridge_status_json);
 
         let remote_status = self.config.remote_peer.as_ref().map(|peer| {
             let (reachable, probe_latency_ms, probe_error) = if probe_remote {
@@ -738,6 +765,23 @@ impl FleetRouter {
             })
         });
 
+        #[expect(clippy::cast_precision_loss, reason = "call counts fit in f64")]
+        let local_avg_latency_ms = if self.counters.local_calls > 0 {
+            self.counters.local_latency_ms_total / (self.counters.local_calls as f64)
+        } else {
+            0.0
+        };
+        let remote_total_calls = self
+            .counters
+            .remote_calls
+            .saturating_add(self.counters.distributed_calls);
+        #[expect(clippy::cast_precision_loss, reason = "call counts fit in f64")]
+        let remote_avg_latency_ms = if remote_total_calls > 0 {
+            self.counters.remote_latency_ms_total / (remote_total_calls as f64)
+        } else {
+            0.0
+        };
+
         let total = self.ledger.total();
         json!({
             "residency_policy": self.config.residency.policy.as_str(),
@@ -754,8 +798,14 @@ impl FleetRouter {
                 "roles": m.roles.iter().map(|r| r.as_str()).collect::<Vec<_>>(),
             })).collect::<Vec<_>>(),
             "active_local": active_local,
+            "active_locals": active_locals_json,
+            "active_remote_bridge": active_remote_bridge,
+            "active_distributed_bridge": active_distributed_bridge,
+            "warmup_error": warmup_error,
             "remote_peer": remote_status,
             "distributed_pipeline_configured": self.config.distributed_pipeline.is_some(),
+            "local_avg_latency_ms": local_avg_latency_ms,
+            "remote_avg_latency_ms": remote_avg_latency_ms,
             "counters": self.counters,
             "token_ledger": {
                 "calls": total.calls,
@@ -777,25 +827,34 @@ impl FleetRouter {
         input: &str,
         max_tokens: usize,
     ) -> Result<(String, String, usize, bool), String> {
-        let prompt = build_prompt(task_kind, instruction, input);
-        let chunks = split_chunks(input, self.config.max_chunk_chars.max(512));
+        let local_ctx = self.target_local_n_ctx(task_kind);
+        let local_chunks =
+            adaptive_chunks(input, local_ctx, max_tokens, self.config.max_chunk_chars);
 
-        // Explicit distributed pipeline route.
+        // Explicit distributed pipeline route (warm persistent HTTP bridge).
         if (prefer_host == "distributed" || task_kind == TaskKind::DistributedPipeline)
             && let Some(dist) = self.config.distributed_pipeline.clone()
         {
             let t0 = Instant::now();
-            match run_distributed_pipeline_prompt(
-                &self.config.engine_bin,
+            let dist_chunks =
+                adaptive_chunks(input, dist.n_ctx, max_tokens, self.config.max_chunk_chars);
+            match self.invoke_distributed_bridge(
                 &dist,
-                &prompt,
+                task_kind,
+                instruction,
+                &dist_chunks,
                 max_tokens,
             ) {
-                Ok(text) => {
+                Ok((text, n_chunks)) => {
                     self.counters.distributed_calls =
                         self.counters.distributed_calls.saturating_add(1);
                     self.counters.remote_latency_ms_total += t0.elapsed().as_secs_f64() * 1000.0;
-                    return Ok((text, format!("distributed:{}", dist.peer_addr), 1, false));
+                    return Ok((
+                        text,
+                        format!("distributed:{}", dist.peer_addr),
+                        n_chunks,
+                        false,
+                    ));
                 }
                 Err(e) => {
                     self.counters.remote_fallbacks =
@@ -810,8 +869,19 @@ impl FleetRouter {
         let want_remote = self.should_try_remote(task_kind, prefer_host);
         if want_remote && let Some(peer) = self.config.remote_peer.clone() {
             let t0 = Instant::now();
-            match self.invoke_remote_map_reduce(&peer, task_kind, instruction, &chunks, max_tokens)
-            {
+            let remote_ctx = match &peer.transport {
+                RemoteTransport::JeroRpc { n_ctx, .. } => *n_ctx,
+                RemoteTransport::OpenAiHttp { .. } => 4096,
+            };
+            let remote_chunks =
+                adaptive_chunks(input, remote_ctx, max_tokens, self.config.max_chunk_chars);
+            match self.invoke_remote_map_reduce(
+                &peer,
+                task_kind,
+                instruction,
+                &remote_chunks,
+                max_tokens,
+            ) {
                 Ok((text, n_chunks)) => {
                     self.counters.remote_calls = self.counters.remote_calls.saturating_add(1);
                     self.counters.remote_latency_ms_total += t0.elapsed().as_secs_f64() * 1000.0;
@@ -829,16 +899,35 @@ impl FleetRouter {
                         "[jero-mcp] remote peer `{}` unavailable, falling back to local: {e}",
                         peer.hardware_label
                     );
-                    let (text, backend, n_chunks) =
-                        self.invoke_local_map_reduce(task_kind, instruction, &chunks, max_tokens)?;
+                    let (text, backend, n_chunks) = self.invoke_local_map_reduce(
+                        task_kind,
+                        instruction,
+                        &local_chunks,
+                        max_tokens,
+                    )?;
                     return Ok((text, backend, n_chunks, true));
                 }
             }
         }
 
         let (text, backend, n_chunks) =
-            self.invoke_local_map_reduce(task_kind, instruction, &chunks, max_tokens)?;
+            self.invoke_local_map_reduce(task_kind, instruction, &local_chunks, max_tokens)?;
         Ok((text, backend, n_chunks, false))
+    }
+
+    fn target_local_n_ctx(&self, task_kind: TaskKind) -> usize {
+        if self.config.local_openai_url.is_some() {
+            return self
+                .desired_local_profile_index(task_kind)
+                .map_or(4096, |idx| self.config.local_models[idx].n_ctx);
+        }
+        let idx = match self.config.residency.policy {
+            ResidencyPolicy::DualHostSplit | ResidencyPolicy::SinglePinned => {
+                self.default_local_profile_index()
+            }
+            ResidencyPolicy::BoundedLru => self.desired_local_profile_index(task_kind),
+        };
+        idx.map_or(2048, |i| self.config.local_models[i].n_ctx)
     }
 
     fn should_try_remote(&self, task_kind: TaskKind, prefer_host: &str) -> bool {
@@ -858,41 +947,162 @@ impl FleetRouter {
         }
     }
 
+    fn invoke_distributed_bridge(
+        &mut self,
+        dist: &DistributedPipelineProfile,
+        task_kind: TaskKind,
+        instruction: &str,
+        chunks: &[String],
+        max_tokens: usize,
+    ) -> Result<(String, usize), String> {
+        let timeout = Duration::from_millis(DEFAULT_REQUEST_TIMEOUT_MS);
+        let connect_timeout = Duration::from_millis(DEFAULT_CONNECT_TIMEOUT_MS);
+        let startup_timeout = Duration::from_millis(self.config.warm_startup_timeout_ms);
+        let engine_bin = self.config.engine_bin.clone();
+
+        for attempt in 0..2 {
+            let needs_spawn = self
+                .active_distributed_bridge
+                .as_mut()
+                .is_none_or(|b| !b.is_alive());
+            if needs_spawn {
+                let bridge = spawn_warm_distributed_bridge(
+                    &engine_bin,
+                    &dist.peer_addr,
+                    &dist.model_path,
+                    &dist.cluster,
+                    dist.n_ctx,
+                    Some(dist.layer_split),
+                    &dist.tls,
+                    dist.insecure_loopback,
+                    startup_timeout,
+                    "distributed-bridge",
+                )?;
+                self.active_distributed_bridge = Some(bridge);
+            }
+            let (base_url, model_id) = match self.active_distributed_bridge.as_ref() {
+                Some(b) => (b.base_url.clone(), b.model_id.clone()),
+                None => return Err("distributed bridge unavailable".to_owned()),
+            };
+            match invoke_openai_map_reduce(
+                &base_url,
+                &model_id,
+                task_kind,
+                instruction,
+                chunks,
+                max_tokens,
+                None,
+                connect_timeout,
+                timeout,
+            ) {
+                Ok(res) => {
+                    if let Some(b) = self.active_distributed_bridge.as_mut() {
+                        b.last_used = Instant::now();
+                    }
+                    return Ok(res);
+                }
+                Err(e) => {
+                    let _ = self.active_distributed_bridge.take();
+                    if attempt == 1 {
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        Err("distributed bridge retry exhausted".to_owned())
+    }
+
     fn invoke_remote_map_reduce(
-        &self,
+        &mut self,
         peer: &RemotePeerConfig,
         task_kind: TaskKind,
         instruction: &str,
         chunks: &[String],
         max_tokens: usize,
     ) -> Result<(String, usize), String> {
-        if chunks.len() <= 1 {
-            let prompt = build_prompt(
-                task_kind,
-                instruction,
-                chunks.first().map_or("", String::as_str),
-            );
-            let reply = call_remote_peer(&self.config.engine_bin, peer, &prompt, max_tokens)?;
-            return Ok((reply, 1));
+        let connect_timeout = Duration::from_millis(peer.connect_timeout_ms.max(100));
+        let request_timeout = Duration::from_millis(peer.request_timeout_ms.max(500));
+        match &peer.transport {
+            RemoteTransport::OpenAiHttp { url, model_id, tls } => {
+                let tls_opt = if url.starts_with("https://") {
+                    Some(tls)
+                } else {
+                    None
+                };
+                invoke_openai_map_reduce(
+                    url,
+                    model_id,
+                    task_kind,
+                    instruction,
+                    chunks,
+                    max_tokens,
+                    tls_opt,
+                    connect_timeout,
+                    request_timeout,
+                )
+            }
+            RemoteTransport::JeroRpc {
+                peer_addr,
+                local_model_path,
+                cluster,
+                n_ctx,
+                tls,
+                insecure_loopback,
+            } => {
+                let startup_timeout = Duration::from_millis(self.config.warm_startup_timeout_ms);
+                let engine_bin = self.config.engine_bin.clone();
+                for attempt in 0..2 {
+                    let needs_spawn = self
+                        .active_remote_bridge
+                        .as_mut()
+                        .is_none_or(|b| !b.is_alive());
+                    if needs_spawn {
+                        let bridge = spawn_warm_distributed_bridge(
+                            &engine_bin,
+                            peer_addr,
+                            local_model_path,
+                            cluster,
+                            *n_ctx,
+                            None,
+                            tls,
+                            *insecure_loopback,
+                            startup_timeout,
+                            "remote-rpc-bridge",
+                        )?;
+                        self.active_remote_bridge = Some(bridge);
+                    }
+                    let (base_url, model_id) = match self.active_remote_bridge.as_ref() {
+                        Some(b) => (b.base_url.clone(), b.model_id.clone()),
+                        None => return Err("remote RPC bridge unavailable".to_owned()),
+                    };
+                    match invoke_openai_map_reduce(
+                        &base_url,
+                        &model_id,
+                        task_kind,
+                        instruction,
+                        chunks,
+                        max_tokens,
+                        None,
+                        connect_timeout,
+                        request_timeout,
+                    ) {
+                        Ok(res) => {
+                            if let Some(b) = self.active_remote_bridge.as_mut() {
+                                b.last_used = Instant::now();
+                            }
+                            return Ok(res);
+                        }
+                        Err(e) => {
+                            let _ = self.active_remote_bridge.take();
+                            if attempt == 1 {
+                                return Err(e);
+                            }
+                        }
+                    }
+                }
+                Err("remote RPC bridge retry exhausted".to_owned())
+            }
         }
-        let mut partials = Vec::with_capacity(chunks.len());
-        for (idx, chunk) in chunks.iter().enumerate() {
-            let p = format!(
-                "Part {}/{}. Summarize key facts relevant to: {instruction}\n\n{chunk}",
-                idx + 1,
-                chunks.len()
-            );
-            partials.push(call_remote_peer(
-                &self.config.engine_bin,
-                peer,
-                &p,
-                max_tokens.min(192),
-            )?);
-        }
-        let combined = partials.join("\n---\n");
-        let final_prompt = build_prompt(task_kind, instruction, &combined);
-        let reply = call_remote_peer(&self.config.engine_bin, peer, &final_prompt, max_tokens)?;
-        Ok((reply, chunks.len()))
     }
 
     fn invoke_local_map_reduce(
@@ -907,59 +1117,23 @@ impl FleetRouter {
         let timeout = Duration::from_millis(DEFAULT_REQUEST_TIMEOUT_MS);
         let connect_timeout = Duration::from_millis(DEFAULT_CONNECT_TIMEOUT_MS);
 
-        let reply = if chunks.len() <= 1 {
-            let prompt = build_prompt(
-                task_kind,
-                instruction,
-                chunks.first().map_or("", String::as_str),
-            );
-            call_openai_http(
-                &base_url,
-                &model_id,
-                &prompt,
-                max_tokens,
-                None,
-                connect_timeout,
-                timeout,
-            )?
-        } else {
-            let mut partials = Vec::with_capacity(chunks.len());
-            for (idx, chunk) in chunks.iter().enumerate() {
-                let p = format!(
-                    "Part {}/{}. Summarize key facts relevant to: {instruction}\n\n{chunk}",
-                    idx + 1,
-                    chunks.len()
-                );
-                partials.push(call_openai_http(
-                    &base_url,
-                    &model_id,
-                    &p,
-                    max_tokens.min(192),
-                    None,
-                    connect_timeout,
-                    timeout,
-                )?);
-            }
-            let combined = partials.join("\n---\n");
-            let final_prompt = build_prompt(task_kind, instruction, &combined);
-            call_openai_http(
-                &base_url,
-                &model_id,
-                &final_prompt,
-                max_tokens,
-                None,
-                connect_timeout,
-                timeout,
-            )?
-        };
-        if let Some(eng) = self.active_local.as_mut() {
-            eng.last_used = Instant::now();
-        }
+        let (reply, n_chunks) = invoke_openai_map_reduce(
+            &base_url,
+            &model_id,
+            task_kind,
+            instruction,
+            chunks,
+            max_tokens,
+            None,
+            connect_timeout,
+            timeout,
+        )?;
         self.counters.local_calls = self.counters.local_calls.saturating_add(1);
         self.counters.local_latency_ms_total += t0.elapsed().as_secs_f64() * 1000.0;
-        Ok((reply, backend_label, chunks.len().max(1)))
+        Ok((reply, backend_label, n_chunks))
     }
 
+    #[allow(clippy::too_many_lines)]
     fn ensure_local_endpoint(
         &mut self,
         task_kind: TaskKind,
@@ -987,57 +1161,90 @@ impl FleetRouter {
             return Err("no local model or local_openai_url configured".to_owned());
         }
 
+        self.active_locals.retain_mut(ManagedLocalEngine::is_alive);
+
         let desired_idx = self.desired_local_profile_index(task_kind).unwrap_or(0);
         let default_idx = self.default_local_profile_index().unwrap_or(0);
+        let max_slots = self.config.residency.max_local_resident_models.max(1);
+        let desired_alias = self.config.local_models[desired_idx].alias.clone();
 
-        // Reuse active warm worker when alive.
-        if let Some(active) = self.active_local.as_mut() {
-            if active.is_alive() {
-                let desired_alias = self.config.local_models[desired_idx].alias.clone();
-                if active.alias == desired_alias {
-                    active.last_used = Instant::now();
+        if let Some(pos) = self
+            .active_locals
+            .iter()
+            .position(|e| e.alias == desired_alias)
+        {
+            let mut eng = self.active_locals.remove(pos);
+            eng.last_used = Instant::now();
+            let out = (
+                eng.base_url.clone(),
+                eng.model_id.clone(),
+                format!("local:{}", eng.alias),
+            );
+            self.active_locals.push(eng);
+            return Ok(out);
+        }
+
+        if !self.active_locals.is_empty() {
+            let can_add_slot = self.active_locals.len() < max_slots
+                && available_ram_mib()
+                    .is_none_or(|mib| mib >= self.config.residency.min_free_ram_mib);
+            if can_add_slot && self.config.residency.policy != ResidencyPolicy::SinglePinned {
+                let profile = self.config.local_models[desired_idx].clone();
+                let engine = spawn_warm_local_engine(
+                    &self.config.engine_bin,
+                    &profile,
+                    Duration::from_millis(self.config.warm_startup_timeout_ms),
+                )?;
+                let out = (
+                    engine.base_url.clone(),
+                    engine.model_id.clone(),
+                    format!("local:{}", engine.alias),
+                );
+                self.active_locals.push(engine);
+                return Ok(out);
+            }
+
+            match self.config.residency.policy {
+                ResidencyPolicy::DualHostSplit | ResidencyPolicy::SinglePinned => {
+                    self.counters.thrash_prevented =
+                        self.counters.thrash_prevented.saturating_add(1);
+                    let mru = self
+                        .active_locals
+                        .last_mut()
+                        .ok_or_else(|| "resident pool unexpectedly empty".to_owned())?;
+                    mru.last_used = Instant::now();
                     return Ok((
-                        active.base_url.clone(),
-                        active.model_id.clone(),
-                        format!("local:{}", active.alias),
+                        mru.base_url.clone(),
+                        mru.model_id.clone(),
+                        format!("local:{}", mru.alias),
                     ));
                 }
-                match self.config.residency.policy {
-                    ResidencyPolicy::DualHostSplit | ResidencyPolicy::SinglePinned => {
+                ResidencyPolicy::BoundedLru => {
+                    let cooldown_ok = self.last_swap.is_none_or(|t| {
+                        t.elapsed().as_secs() >= self.config.residency.min_swap_interval_secs
+                    });
+                    let ram_ok = available_ram_mib()
+                        .is_none_or(|mib| mib >= self.config.residency.min_free_ram_mib);
+                    if !cooldown_ok || !ram_ok {
                         self.counters.thrash_prevented =
                             self.counters.thrash_prevented.saturating_add(1);
-                        active.last_used = Instant::now();
+                        let mru = self
+                            .active_locals
+                            .last_mut()
+                            .ok_or_else(|| "resident pool unexpectedly empty".to_owned())?;
+                        mru.last_used = Instant::now();
                         return Ok((
-                            active.base_url.clone(),
-                            active.model_id.clone(),
-                            format!("local:{}", active.alias),
+                            mru.base_url.clone(),
+                            mru.model_id.clone(),
+                            format!("local:{}", mru.alias),
                         ));
                     }
-                    ResidencyPolicy::BoundedLru => {
-                        let cooldown_ok = self.last_swap.is_none_or(|t| {
-                            t.elapsed().as_secs() >= self.config.residency.min_swap_interval_secs
-                        });
-                        let ram_ok = available_ram_mib()
-                            .is_none_or(|mib| mib >= self.config.residency.min_free_ram_mib);
-                        if !cooldown_ok || !ram_ok {
-                            self.counters.thrash_prevented =
-                                self.counters.thrash_prevented.saturating_add(1);
-                            active.last_used = Instant::now();
-                            return Ok((
-                                active.base_url.clone(),
-                                active.model_id.clone(),
-                                format!("local:{}", active.alias),
-                            ));
-                        }
-                        // Allowed swap: cleanly terminate prior resident process first.
-                        let old = self.active_local.take();
+                    if !self.active_locals.is_empty() {
+                        let old = self.active_locals.remove(0);
                         drop(old);
                         self.counters.model_swaps = self.counters.model_swaps.saturating_add(1);
                     }
                 }
-            } else {
-                active.shutdown();
-                self.active_local = None;
             }
         }
 
@@ -1057,7 +1264,7 @@ impl FleetRouter {
             engine.model_id.clone(),
             format!("local:{}", engine.alias),
         );
-        self.active_local = Some(engine);
+        self.active_locals.push(engine);
         Ok(out)
     }
 
@@ -1088,29 +1295,47 @@ impl FleetRouter {
         if idle_limit == 0 {
             return;
         }
-        if let Some(active) = self.active_local.as_ref()
-            && active.last_used.elapsed().as_secs() >= idle_limit
+        self.active_locals
+            .retain(|eng| eng.last_used.elapsed().as_secs() < idle_limit);
+        if let Some(b) = self.active_remote_bridge.as_ref()
+            && b.last_used.elapsed().as_secs() >= idle_limit
         {
-            let old = self.active_local.take();
-            drop(old);
+            let _ = self.active_remote_bridge.take();
+        }
+        if let Some(b) = self.active_distributed_bridge.as_ref()
+            && b.last_used.elapsed().as_secs() >= idle_limit
+        {
+            let _ = self.active_distributed_bridge.take();
         }
     }
+}
+
+fn bridge_status_json(eng: &mut ManagedLocalEngine) -> Value {
+    json!({
+        "alias": eng.alias,
+        "model_path": eng.model_path,
+        "pid": eng.child.id(),
+        "alive": eng.is_alive(),
+        "uptime_secs": eng.started_at.elapsed().as_secs(),
+        "idle_secs": eng.last_used.elapsed().as_secs(),
+        "base_url": eng.base_url,
+    })
 }
 
 fn contains_any(haystack: &str, needles: &[&str]) -> bool {
     needles.iter().any(|n| haystack.contains(n))
 }
 
-fn build_prompt(task_kind: TaskKind, instruction: &str, input: &str) -> String {
-    let role_prefix = match task_kind {
+fn role_system_prompt(task_kind: TaskKind) -> &'static str {
+    match task_kind {
         TaskKind::LogTriage => {
-            "Identify root causes, exact file:line spans, and minimal fixes concisely."
+            "Identify root causes, exact file:line spans, and minimal fixes concisely. Do not repeat yourself."
         }
         TaskKind::FastSummary => {
-            "Provide a concise, factual summary preserving key identifiers and numbers."
+            "Provide a concise, factual summary preserving key identifiers and numbers. Do not repeat headings or boilerplate."
         }
         TaskKind::CodeExplain => {
-            "Explain the behavior and key invariants concisely in peer-engineering tone."
+            "Explain the behavior and key invariants concisely in objective peer-engineering tone."
         }
         TaskKind::PrDraft => {
             "Draft a concise, objective PR summary noting changes and verification."
@@ -1120,12 +1345,130 @@ fn build_prompt(task_kind: TaskKind, instruction: &str, input: &str) -> String {
         }
         TaskKind::DistributedPipeline => "Analyze and answer concisely.",
         TaskKind::Auto => "Answer concisely and accurately.",
-    };
-    if input.trim().is_empty() {
-        format!("{role_prefix}\n\nTask: {instruction}")
-    } else {
-        format!("{role_prefix}\n\nTask: {instruction}\n\nContext:\n{input}")
     }
+}
+
+fn build_user_prompt(instruction: &str, input: &str) -> String {
+    if input.trim().is_empty() {
+        instruction.to_owned()
+    } else {
+        format!("{instruction}\n\nContext:\n{input}")
+    }
+}
+
+/// Computes single-shot vs map-reduce chunks calibrated to the target route's `n_ctx`.
+#[must_use]
+pub fn adaptive_chunks(
+    input: &str,
+    target_n_ctx: usize,
+    max_tokens: usize,
+    configured_max_chunk_chars: usize,
+) -> Vec<String> {
+    let overhead_tokens = max_tokens.saturating_add(192);
+    let single_shot_char_budget = target_n_ctx
+        .saturating_sub(overhead_tokens)
+        .saturating_mul(3)
+        .max(512);
+    if input.chars().count() <= single_shot_char_budget {
+        return vec![input.to_owned()];
+    }
+    let chunk_size = configured_max_chunk_chars
+        .max(512)
+        .min(single_shot_char_budget);
+    split_chunks(input, chunk_size)
+}
+
+/// Strips `<think>...</think>` blocks and trailing chat stop markers from model output.
+#[must_use]
+pub fn clean_model_response(raw: &str) -> String {
+    let mut text = raw.to_owned();
+    while let Some(start) = text.find("<think>") {
+        if let Some(end_rel) = text[start + "<think>".len()..].find("</think>") {
+            let end = start + "<think>".len() + end_rel + "</think>".len();
+            text.replace_range(start..end, "");
+        } else {
+            text.replace_range(start..start + "<think>".len(), "");
+        }
+    }
+    if let Some(pos) = text.find("</think>") {
+        text = text[pos + "</think>".len()..].to_owned();
+    }
+    for marker in [
+        "<|im_end|>",
+        "<|eot_id|>",
+        "<|end|>",
+        "<end_of_turn>",
+        "<|endoftext|>",
+        "<|end_of_text|>",
+        "</s>",
+        "\nTask:",
+        "\nUser:",
+    ] {
+        if let Some(pos) = text.find(marker) {
+            text.truncate(pos);
+        }
+    }
+    text.trim().to_owned()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn invoke_openai_map_reduce(
+    base_url: &str,
+    model_id: &str,
+    task_kind: TaskKind,
+    instruction: &str,
+    chunks: &[String],
+    max_tokens: usize,
+    tls: Option<&TlsClientPaths>,
+    connect_timeout: Duration,
+    request_timeout: Duration,
+) -> Result<(String, usize), String> {
+    let sys_prompt = role_system_prompt(task_kind);
+    if chunks.len() <= 1 {
+        let user_prompt = build_user_prompt(instruction, chunks.first().map_or("", String::as_str));
+        let reply = call_openai_http(
+            base_url,
+            model_id,
+            sys_prompt,
+            &user_prompt,
+            max_tokens,
+            tls,
+            connect_timeout,
+            request_timeout,
+        )?;
+        return Ok((reply, 1));
+    }
+    let mut partials = Vec::with_capacity(chunks.len());
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let user_prompt = format!(
+            "Part {}/{}. Extract only key facts relevant to: {instruction}\n\n{chunk}",
+            idx + 1,
+            chunks.len()
+        );
+        partials.push(call_openai_http(
+            base_url,
+            model_id,
+            sys_prompt,
+            &user_prompt,
+            max_tokens.min(192),
+            tls,
+            connect_timeout,
+            request_timeout,
+        )?);
+    }
+    let combined = partials.join("\n---\n");
+    let final_user = build_user_prompt(instruction, &combined);
+    let reply = call_openai_http(
+        base_url,
+        model_id,
+        sys_prompt,
+        &final_user,
+        max_tokens,
+        tls,
+        connect_timeout,
+        request_timeout,
+    )?;
+    Ok((reply, chunks.len()))
 }
 
 fn split_chunks(input: &str, max_chars: usize) -> Vec<String> {
@@ -1269,126 +1612,108 @@ fn spawn_warm_local_engine(
     })
 }
 
-fn call_remote_peer(
+#[allow(clippy::too_many_arguments)]
+fn spawn_warm_distributed_bridge(
     engine_bin: &Path,
-    peer: &RemotePeerConfig,
-    prompt: &str,
-    max_tokens: usize,
-) -> Result<String, String> {
-    let connect_timeout = Duration::from_millis(peer.connect_timeout_ms.max(100));
-    let request_timeout = Duration::from_millis(peer.request_timeout_ms.max(500));
-    match &peer.transport {
-        RemoteTransport::OpenAiHttp { url, model_id, tls } => {
-            let tls_opt = if url.starts_with("https://") {
-                Some(tls)
-            } else {
-                None
-            };
-            call_openai_http(
-                url,
-                model_id,
-                prompt,
-                max_tokens,
-                tls_opt,
-                connect_timeout,
-                request_timeout,
-            )
-        }
-        RemoteTransport::JeroRpc {
-            peer_addr,
-            local_model_path,
-            cluster,
-            n_ctx,
-            tls,
-            insecure_loopback,
-        } => {
-            let mut cmd = Command::new(engine_bin);
-            cmd.arg("--distributed")
-                .arg("--remote-full")
-                .arg("--peer")
-                .arg(peer_addr)
-                .arg("--model")
-                .arg(local_model_path)
-                .arg("--cluster")
-                .arg(cluster)
-                .arg("--n-ctx")
-                .arg(n_ctx.to_string())
-                .arg("--max-tokens")
-                .arg(max_tokens.to_string())
-                .arg("--prompt")
-                .arg(prompt)
-                .arg("--no-mlock")
-                .arg("--json");
-            append_tls_cli_args(&mut cmd, tls, *insecure_loopback);
-            let output = cmd.output().map_err(|e| {
-                format!(
-                    "failed to execute remote-full `{}`: {e}",
-                    engine_bin.display()
-                )
-            })?;
-            if !output.status.success() {
-                return Err(format!(
-                    "remote-full exited {:?}: {}",
-                    output.status,
-                    String::from_utf8_lossy(&output.stderr).trim()
-                ));
-            }
-            let parsed: Value = serde_json::from_slice(&output.stdout)
-                .map_err(|e| format!("invalid JSON from remote-full: {e}"))?;
-            parsed
-                .get("text")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned)
-                .ok_or_else(|| "remote-full JSON missing `text` field".to_owned())
-        }
-    }
-}
-
-fn run_distributed_pipeline_prompt(
-    engine_bin: &Path,
-    dist: &DistributedPipelineProfile,
-    prompt: &str,
-    max_tokens: usize,
-) -> Result<String, String> {
+    peer_addr: &str,
+    model_path: &Path,
+    cluster: &str,
+    n_ctx: usize,
+    layer_split: Option<usize>,
+    tls: &TlsClientPaths,
+    insecure_loopback: bool,
+    startup_timeout: Duration,
+    alias: &str,
+) -> Result<ManagedLocalEngine, String> {
+    let port = pick_free_loopback_port()?;
+    let bind_addr = format!("127.0.0.1:{port}");
     let mut cmd = Command::new(engine_bin);
     cmd.arg("--distributed")
+        .arg("--serve-openai")
+        .arg(&bind_addr)
         .arg("--peer")
-        .arg(&dist.peer_addr)
-        .arg("--layer-split")
-        .arg(dist.layer_split.to_string())
+        .arg(peer_addr)
         .arg("--model")
-        .arg(&dist.model_path)
+        .arg(model_path)
         .arg("--cluster")
-        .arg(&dist.cluster)
+        .arg(cluster)
         .arg("--n-ctx")
-        .arg(dist.n_ctx.to_string())
-        .arg("--max-tokens")
-        .arg(max_tokens.to_string())
-        .arg("--prompt")
-        .arg(prompt)
+        .arg(n_ctx.to_string())
         .arg("--no-mlock")
-        .arg("--json");
-    append_tls_cli_args(&mut cmd, &dist.tls, dist.insecure_loopback);
-    let output = cmd.output().map_err(|e| {
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    if let Some(k) = layer_split {
+        cmd.arg("--layer-split").arg(k.to_string());
+    } else {
+        cmd.arg("--remote-full").arg("--threads").arg("1");
+    }
+    append_tls_cli_args(&mut cmd, tls, insecure_loopback);
+    let mut child = cmd.spawn().map_err(|e| {
         format!(
-            "failed to execute distributed `{}`: {e}",
+            "failed to spawn `{}` for {alias} (`{peer_addr}`): {e}",
             engine_bin.display()
         )
     })?;
-    if !output.status.success() {
-        return Err(format!(
-            "distributed pipeline exited {:?}: {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-    let parsed: Value = serde_json::from_slice(&output.stdout)
-        .map_err(|e| format!("invalid JSON from distributed pipeline: {e}"))?;
-    parsed
-        .get("text")
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned)
-        .ok_or_else(|| "distributed pipeline JSON missing `text` field".to_owned())
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "failed to capture jero-engine bridge stdout".to_owned())?;
+    let (tx, rx) = std::sync::mpsc::channel::<Result<String, String>>();
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            Ok(n) if n > 0 => {
+                if let Some(url) = line.trim().strip_prefix("JERO_OPENAI_LISTEN_URL=") {
+                    let _ = tx.send(Ok(url.to_owned()));
+                } else {
+                    let _ = tx.send(Err(format!(
+                        "unexpected jero-engine bridge startup line: {line:?}"
+                    )));
+                }
+            }
+            Ok(_) => {
+                let _ = tx.send(Err(
+                    "jero-engine bridge exited before printing listen URL".to_owned()
+                ));
+            }
+            Err(e) => {
+                let _ = tx.send(Err(format!(
+                    "failed reading jero-engine bridge stdout: {e}"
+                )));
+            }
+        }
+    });
+    let base_url = match rx.recv_timeout(startup_timeout) {
+        Ok(Ok(url)) => url,
+        Ok(Err(e)) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e);
+        }
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!(
+                "timed out waiting for {alias} (`{peer_addr}`) to listen on {bind_addr}"
+            ));
+        }
+    };
+    let model_id = model_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("jero-distributed-model")
+        .to_owned();
+    let now = Instant::now();
+    Ok(ManagedLocalEngine {
+        alias: alias.to_owned(),
+        model_path: model_path.to_path_buf(),
+        base_url,
+        model_id,
+        child,
+        started_at: now,
+        last_used: now,
+    })
 }
 
 fn append_tls_cli_args(cmd: &mut Command, tls: &TlsClientPaths, insecure_loopback: bool) {
@@ -1540,10 +1865,12 @@ fn build_tls_client_config(tls: &TlsClientPaths) -> Result<Arc<ClientConfig>, St
     Ok(Arc::new(config))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn call_openai_http(
     base_url: &str,
     model_id: &str,
-    prompt: &str,
+    system_prompt: &str,
+    user_prompt: &str,
     max_tokens: usize,
     tls: Option<&TlsClientPaths>,
     connect_timeout: Duration,
@@ -1566,8 +1893,14 @@ fn call_openai_http(
     };
     let body = json!({
         "model": model_id,
-        "messages": [{"role": "user", "content": prompt}],
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt}
+        ],
         "max_tokens": max_tokens,
+        "repeat_penalty": 1.1,
+        "stop": ["\nTask:", "\nUser:", "<|im_end|>", "<|eot_id|>", "<|end|>", "<end_of_turn>"],
+        "chat_template_kwargs": { "enable_thinking": false },
         "stream": false,
     })
     .to_string();
@@ -1735,7 +2068,7 @@ fn decode_chunked(raw: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(miri)))]
 fn available_ram_mib() -> Option<u64> {
     let text = std::fs::read_to_string("/proc/meminfo").ok()?;
     for line in text.lines() {
@@ -1747,39 +2080,83 @@ fn available_ram_mib() -> Option<u64> {
     None
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", not(miri)))]
 fn available_ram_mib() -> Option<u64> {
-    let output = Command::new("vm_stat").output().ok()?;
-    if !output.status.success() {
-        return None;
+    // Query Mach `host_statistics64(HOST_VM_INFO64)` directly to avoid forking `vm_stat`.
+    unsafe extern "C" {
+        fn mach_host_self() -> libc::mach_port_t;
+        fn host_statistics64(
+            host_priv: libc::mach_port_t,
+            flavor: libc::c_int,
+            host_info_out: *mut libc::integer_t,
+            host_info_out_cnt: *mut libc::mach_msg_type_number_t,
+        ) -> libc::kern_return_t;
+        fn host_page_size(
+            host: libc::mach_port_t,
+            page_size: *mut libc::vm_size_t,
+        ) -> libc::kern_return_t;
     }
-    let text = String::from_utf8_lossy(&output.stdout);
-    let page_size = text
-        .lines()
-        .next()
-        .and_then(|line| {
-            let idx = line.find("page size of ")?;
-            let after = &line[idx + "page size of ".len()..];
-            after.split_whitespace().next()?.parse::<u64>().ok()
-        })
-        .unwrap_or(16_384);
-    let mut free_pages = 0_u64;
-    for line in text.lines() {
-        let is_avail = line.starts_with("Pages free:")
-            || line.starts_with("Pages inactive:")
-            || line.starts_with("Pages speculative:")
-            || line.starts_with("Pages purgeable:");
-        if is_avail && let Some(val) = line.split(':').nth(1) {
-            let digits: String = val.chars().filter(char::is_ascii_digit).collect();
-            if let Ok(n) = digits.parse::<u64>() {
-                free_pages = free_pages.saturating_add(n);
-            }
-        }
+    const HOST_VM_INFO64: libc::c_int = 4;
+    #[repr(C)]
+    #[derive(Default)]
+    struct VmStatistics64 {
+        free_count: u32,
+        active_count: u32,
+        inactive_count: u32,
+        wire_count: u32,
+        zero_fill_count: u64,
+        reactivations: u64,
+        pageins: u64,
+        pageouts: u64,
+        faults: u64,
+        cow_faults: u64,
+        lookups: u64,
+        hits: u64,
+        purges: u64,
+        purgeable_count: u32,
+        speculative_count: u32,
+        decompressions: u64,
+        compressions: u64,
+        swapins: u64,
+        swapouts: u64,
+        compressor_page_count: u32,
+        throttled_count: u32,
+        external_page_count: u32,
+        internal_page_count: u32,
+        total_uncompressed_pages_in_compressor: u64,
     }
-    Some(free_pages.saturating_mul(page_size) / (1024 * 1024))
+    let mut stats = VmStatistics64::default();
+    let mut count =
+        u32::try_from(size_of::<VmStatistics64>() / size_of::<libc::integer_t>()).unwrap_or(0);
+    let mut page_size: libc::vm_size_t = 16_384;
+    // SAFETY: Standard Mach VM statistics query writing into properly sized stack structs.
+    let (kr_stats, kr_page) = unsafe {
+        let host = mach_host_self();
+        let kp = host_page_size(host, &raw mut page_size);
+        let ks = host_statistics64(
+            host,
+            HOST_VM_INFO64,
+            (&raw mut stats).cast::<libc::integer_t>(),
+            &raw mut count,
+        );
+        (ks, kp)
+    };
+    if kr_stats == 0 {
+        let ps = if kr_page == 0 && page_size > 0 {
+            page_size as u64
+        } else {
+            16_384
+        };
+        let avail_pages = u64::from(stats.free_count)
+            .saturating_add(u64::from(stats.inactive_count))
+            .saturating_add(u64::from(stats.speculative_count))
+            .saturating_add(u64::from(stats.purgeable_count));
+        return Some(avail_pages.saturating_mul(ps) / (1024 * 1024));
+    }
+    None
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(any(miri, not(any(target_os = "linux", target_os = "macos"))))]
 const fn available_ram_mib() -> Option<u64> {
     None
 }
@@ -1867,5 +2244,22 @@ mod tests {
         assert_eq!(ResidencyPolicy::parse("invalid"), None);
         let u = parse_http_url("https://192.0.2.10:8443/v1").expect("parse url");
         assert!(u.https && u.host == "192.0.2.10" && u.port == 8443 && u.base_path == "/v1");
+    }
+
+    #[test]
+    fn adaptive_chunking_and_response_hygiene() {
+        let doc = "a".repeat(4200);
+        // n_ctx=4096 easily fits 4200 chars in one single-shot pass.
+        assert_eq!(adaptive_chunks(&doc, 4096, 256, 3000).len(), 1);
+        // n_ctx=1024 splits into bounded chunks so prompts never overflow context.
+        assert!(adaptive_chunks(&doc, 1024, 256, 3000).len() >= 2);
+        assert_eq!(
+            clean_model_response("<think>internal reasoning</think>\nSummary ok.<|im_end|>"),
+            "Summary ok."
+        );
+        assert_eq!(
+            clean_model_response("Answer: ok.\nTask: repeat"),
+            "Answer: ok."
+        );
     }
 }
