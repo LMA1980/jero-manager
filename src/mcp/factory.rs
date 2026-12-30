@@ -522,12 +522,33 @@ pub fn call_cad_openscad(router: &mut FleetRouter, args: &Value) -> Result<Strin
             serde_json::to_string_pretty(&result).unwrap_or_else(|_| result.to_string())
         }
         "verify_dfm" => {
-            let mut payload = json!({
-                "material": args.get("material").and_then(Value::as_str).unwrap_or("petg"),
-                "nozzle_mm": args.get("nozzle_mm").and_then(Value::as_f64).unwrap_or(0.4),
-                "layer_height_mm": args.get("layer_height_mm").and_then(Value::as_f64).unwrap_or(0.2),
-            });
+            let mut payload = args.get("payload").cloned().unwrap_or_else(|| json!({}));
             if let Some(obj) = payload.as_object_mut() {
+                let material = args
+                    .get("material")
+                    .and_then(Value::as_str)
+                    .unwrap_or("petg");
+                let nozzle_mm = args.get("nozzle_mm").and_then(Value::as_f64).unwrap_or(0.4);
+                let layer_height_mm = args
+                    .get("layer_height_mm")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.2);
+                let min_wall_mm = args
+                    .get("min_wall_thickness_mm")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(1.2);
+                let min_clearance_mm = args
+                    .get("min_clearance_mm")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.4);
+                obj.entry("material").or_insert_with(|| json!(material));
+                obj.entry("nozzle_mm").or_insert_with(|| json!(nozzle_mm));
+                obj.entry("layer_height_mm")
+                    .or_insert_with(|| json!(layer_height_mm));
+                obj.entry("min_wall_thickness_mm")
+                    .or_insert_with(|| json!(min_wall_mm));
+                obj.entry("min_clearance_mm")
+                    .or_insert_with(|| json!(min_clearance_mm));
                 if let Ok(scad) = resolve_optional_scad_source(args)
                     && let Some(s) = scad
                 {

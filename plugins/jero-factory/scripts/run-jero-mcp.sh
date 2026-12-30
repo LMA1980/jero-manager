@@ -1,6 +1,11 @@
 #!/bin/sh
 set -eu
 
+if [ "${1:-}" != "hook" ] && [ -z "${JERO_MCP_CONFIG:-}" ] && [ -n "${HOME:-}" ] && [ -r "${HOME}/.config/jero-mcp/config.json" ]; then
+    JERO_MCP_CONFIG="${HOME}/.config/jero-mcp/config.json"
+    export JERO_MCP_CONFIG
+fi
+
 if [ -n "${JERO_MCP_BIN:-}" ] && [ -x "${JERO_MCP_BIN}" ]; then
     exec "${JERO_MCP_BIN}" "$@"
 fi

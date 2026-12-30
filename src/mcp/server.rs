@@ -292,6 +292,8 @@ fn tool_definitions() -> Value {
                     "material": { "type": "string" },
                     "nozzle_mm": { "type": "number" },
                     "layer_height_mm": { "type": "number" },
+                    "min_wall_thickness_mm": { "type": "number" },
+                    "min_clearance_mm": { "type": "number" },
                     "triangles": { "type": "array" },
                     "compiler_log": { "type": "string" },
                     "payload": { "type": "object" },
