@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use crate::mcp::compress::{CompressOptions, LogHint, compress_log};
 use crate::mcp::grep::{GrepOptions, grep_context, grep_directory};
-use crate::mcp::input::load_input;
+use crate::mcp::input::{load_input, load_input_with_range};
 use crate::mcp::router::{AssistRequest, FleetRouter, TaskKind};
 
 const DEFAULT_PROTOCOL_VERSION: &str = "2025-03-26";
@@ -138,8 +138,12 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "Path to input file (mutually exclusive with text)." },
-                    "text": { "type": "string", "description": "Inline input text (mutually exclusive with path)." },
+                    "path": { "type": "string", "description": "Path to input file (may be combined with text)." },
+                    "text": { "type": "string", "description": "Inline input text (may be combined with path)." },
+                    "start_line": { "type": "integer", "minimum": 1, "description": "Optional 1-indexed inclusive start line when reading path/text." },
+                    "end_line": { "type": "integer", "minimum": 1, "description": "Optional 1-indexed inclusive end line when reading path/text." },
+                    "model": { "type": "string", "description": "Optional local model alias or filename stem override." },
+                    "enable_thinking": { "type": "boolean", "description": "Optional thinking-mode override for supported templates." },
                     "focus": { "type": "string", "description": "Optional focus question or summary goal." },
                     "max_tokens": { "type": "integer", "minimum": 16, "maximum": 2048, "description": "Maximum summary tokens." }
                 }
@@ -154,12 +158,16 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "task_kind": {
                         "type": "string",
-                        "enum": ["auto", "log_triage", "fast_summary", "code_explain", "pr_draft", "deep_reasoning", "distributed_pipeline"],
+                        "enum": ["auto", "log_triage", "fast_summary", "code_explain", "code_review", "pr_draft", "deep_reasoning", "distributed_pipeline"],
                         "description": "Task class guiding host/model selection."
                     },
                     "instruction": { "type": "string", "description": "Concise task instruction." },
-                    "path": { "type": "string", "description": "Optional file path providing context." },
-                    "text": { "type": "string", "description": "Optional inline text providing context." },
+                    "path": { "type": "string", "description": "Optional file path providing context (may be combined with text)." },
+                    "text": { "type": "string", "description": "Optional inline text providing context (may be combined with path)." },
+                    "start_line": { "type": "integer", "minimum": 1, "description": "Optional 1-indexed inclusive start line when reading path/text." },
+                    "end_line": { "type": "integer", "minimum": 1, "description": "Optional 1-indexed inclusive end line when reading path/text." },
+                    "model": { "type": "string", "description": "Optional local model alias or filename stem override." },
+                    "enable_thinking": { "type": "boolean", "description": "Optional thinking-mode override (defaults true for deep_reasoning, false otherwise)." },
                     "prefer_host": { "type": "string", "enum": ["auto", "local", "remote", "distributed"], "description": "Optional host override." },
                     "max_tokens": { "type": "integer", "minimum": 16, "maximum": 2048, "description": "Maximum generated tokens." }
                 }
@@ -285,7 +293,7 @@ fn call_grep_context(router: &mut FleetRouter, args: &Value) -> Value {
 }
 
 fn call_summarize(router: &mut FleetRouter, args: &Value) -> Value {
-    let input = match resolve_arg_input(args) {
+    let input = match resolve_arg_input_with_range(args) {
         Ok(s) => s,
         Err(e) => return tool_err(&e),
     };
@@ -293,6 +301,8 @@ fn call_summarize(router: &mut FleetRouter, args: &Value) -> Value {
         .get("focus")
         .and_then(Value::as_str)
         .unwrap_or("Summarize the key points, errors, and actionable details.");
+    let model = args.get("model").and_then(Value::as_str);
+    let enable_thinking = args.get("enable_thinking").and_then(Value::as_bool);
     let max_tokens = args
         .get("max_tokens")
         .and_then(Value::as_u64)
@@ -305,6 +315,8 @@ fn call_summarize(router: &mut FleetRouter, args: &Value) -> Value {
             instruction: focus,
             input: &input,
             prefer_host: None,
+            model,
+            enable_thinking,
             max_tokens,
         },
     ) {
@@ -333,7 +345,7 @@ fn call_local_assist(router: &mut FleetRouter, args: &Value) -> Value {
     };
     let has_source = args.get("path").is_some() || args.get("text").is_some();
     let input = if has_source {
-        match resolve_arg_input(args) {
+        match resolve_arg_input_with_range(args) {
             Ok(s) => s,
             Err(e) => return tool_err(&e),
         }
@@ -342,11 +354,13 @@ fn call_local_assist(router: &mut FleetRouter, args: &Value) -> Value {
     };
     let task_kind = TaskKind::parse(args.get("task_kind").and_then(Value::as_str));
     let prefer_host = args.get("prefer_host").and_then(Value::as_str);
+    let model = args.get("model").and_then(Value::as_str);
+    let enable_thinking = args.get("enable_thinking").and_then(Value::as_bool);
     let max_tokens = args
         .get("max_tokens")
         .and_then(Value::as_u64)
         .and_then(|v| usize::try_from(v).ok())
-        .unwrap_or(256);
+        .unwrap_or(0);
     match router.assist(
         "local_assist",
         &AssistRequest {
@@ -354,6 +368,8 @@ fn call_local_assist(router: &mut FleetRouter, args: &Value) -> Value {
             instruction,
             input: &input,
             prefer_host,
+            model,
+            enable_thinking,
             max_tokens,
         },
     ) {
@@ -376,6 +392,20 @@ fn resolve_arg_input(args: &Value) -> Result<String, String> {
     let path = args.get("path").and_then(Value::as_str);
     let text = args.get("text").and_then(Value::as_str);
     load_input(path, text).map_err(|e| e.to_string())
+}
+
+fn resolve_arg_input_with_range(args: &Value) -> Result<String, String> {
+    let path = args.get("path").and_then(Value::as_str);
+    let text = args.get("text").and_then(Value::as_str);
+    let start_line = args
+        .get("start_line")
+        .and_then(Value::as_u64)
+        .and_then(|v| usize::try_from(v).ok());
+    let end_line = args
+        .get("end_line")
+        .and_then(Value::as_u64)
+        .and_then(|v| usize::try_from(v).ok());
+    load_input_with_range(path, text, start_line, end_line).map_err(|e| e.to_string())
 }
 
 fn tool_ok(text: &str) -> Value {
