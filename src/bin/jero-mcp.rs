@@ -1,17 +1,19 @@
-//! `jero-mcp`: stdio Model Context Protocol (MCP) server for local log compression and
+//! `jero-mcp`: stdio Model Context Protocol (MCP) server and Antigravity lifecycle hook CLI for
+//! local log compression, multimodal/CAD/speech/research/decision factory tools, and
 //! anti-thrashing multi-host inference routing across heterogeneous Jero nodes.
 
 use std::io;
 use std::process::ExitCode;
 
-use jero_manager::mcp::{FleetRouter, McpRouterConfig, run_stdio_server};
+use jero_manager::mcp::{FleetRouter, McpRouterConfig, run_hook_cli, run_stdio_server};
 
 fn main() -> ExitCode {
-    if let Some(arg) = std::env::args().nth(1) {
+    let mut args = std::env::args().skip(1);
+    if let Some(arg) = args.next() {
         match arg.as_str() {
             "-h" | "--help" => {
                 println!(
-                    "jero-mcp {}\nStdio MCP server exposing compress_log, grep_context, summarize, local_assist, and fleet_status.\n\nEnvironment variables:\n  JERO_MCP_CONFIG            JSON configuration path\n  JERO_MCP_ENGINE_BIN        Path to jero-engine executable\n  JERO_MCP_MODEL             Local GGUF model path shortcut\n  JERO_MCP_CLUSTER           Local cluster label (default: auto)\n  JERO_MCP_REMOTE_URL        Remote OpenAI-compatible HTTP/HTTPS base URL\n  JERO_MCP_RESIDENCY_POLICY  dual_host_split | single_pinned | bounded_lru",
+                    "jero-mcp {}\nStdio MCP server exposing 12 composite factory tools:\n  compress_log, grep_context, summarize, local_assist, fleet_status,\n  engine_run, engine_bench, deep_research, cad_openscad, media_studio,\n  speech_audio, decision_plan\n\nSubcommands:\n  hook <session-start|pre-invocation|pre-tool-use|post-tool-use|stop>\n\nEnvironment variables:\n  JERO_MCP_CONFIG            JSON configuration path\n  JERO_MCP_ENGINE_BIN        Path to jero-engine executable\n  JERO_MCP_MODEL             Local GGUF model path shortcut\n  JERO_MCP_CLUSTER           Local cluster label (default: auto)\n  JERO_MCP_REMOTE_URL        Remote OpenAI-compatible HTTP/HTTPS base URL\n  JERO_MCP_RESIDENCY_POLICY  dual_host_split | single_pinned | bounded_lru\n  JERO_FACTORY_OUTPUT_DIR    Artifact output directory override (falls back to PLUGIN_DATA)",
                     env!("CARGO_PKG_VERSION")
                 );
                 return ExitCode::SUCCESS;
@@ -19,6 +21,13 @@ fn main() -> ExitCode {
             "-V" | "--version" => {
                 println!("jero-mcp {}", env!("CARGO_PKG_VERSION"));
                 return ExitCode::SUCCESS;
+            }
+            "hook" => {
+                let event = args.next().unwrap_or_default();
+                let stdin = io::stdin();
+                let stdout = io::stdout();
+                let code = run_hook_cli(&event, stdin.lock(), stdout.lock());
+                return ExitCode::from(u8::try_from(code.max(0)).unwrap_or(0));
             }
             other => {
                 eprintln!("[jero-mcp error] unknown argument `{other}` (use --help)");

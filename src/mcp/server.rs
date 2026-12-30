@@ -8,6 +8,10 @@ use std::io::{BufRead, Write};
 use serde_json::{Value, json};
 
 use crate::mcp::compress::{CompressOptions, LogHint, compress_log};
+use crate::mcp::engine_tools::{run_engine_bench, run_engine_cli};
+use crate::mcp::factory::{
+    call_cad_openscad, call_decision_plan, call_deep_research, call_media_studio, call_speech_audio,
+};
 use crate::mcp::grep::{GrepOptions, grep_context, grep_directory};
 use crate::mcp::input::{load_input, load_input_with_range};
 use crate::mcp::router::{AssistRequest, FleetRouter, TaskKind};
@@ -100,6 +104,7 @@ fn handle_initialize(params: &Value) -> Value {
     })
 }
 
+#[allow(clippy::too_many_lines)]
 fn tool_definitions() -> Value {
     json!([
         {
@@ -158,7 +163,7 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "task_kind": {
                         "type": "string",
-                        "enum": ["auto", "log_triage", "fast_summary", "code_explain", "code_review", "pr_draft", "deep_reasoning", "distributed_pipeline"],
+                        "enum": ["auto", "chat", "planning", "log_triage", "fast_summary", "code_explain", "code_review", "pr_draft", "deep_reasoning", "distributed_pipeline"],
                         "description": "Task class guiding host/model selection."
                     },
                     "instruction": { "type": "string", "description": "Concise task instruction." },
@@ -168,6 +173,9 @@ fn tool_definitions() -> Value {
                     "end_line": { "type": "integer", "minimum": 1, "description": "Optional 1-indexed inclusive end line when reading path/text." },
                     "model": { "type": "string", "description": "Optional local model alias or filename stem override." },
                     "enable_thinking": { "type": "boolean", "description": "Optional thinking-mode override (defaults true for deep_reasoning, false otherwise)." },
+                    "repeat_penalty_millis": { "type": "integer", "minimum": 1000, "maximum": 2000, "description": "Optional repetition penalty in milli-units (1000 = disabled)." },
+                    "raw_prompt": { "type": "boolean", "description": "Optional flag skipping chat template wrapping." },
+                    "ignore_eos": { "type": "boolean", "description": "Optional flag continuing generation past EOS tokens." },
                     "prefer_host": { "type": "string", "enum": ["auto", "local", "remote", "distributed"], "description": "Optional host override." },
                     "max_tokens": { "type": "integer", "minimum": 16, "maximum": 2048, "description": "Maximum generated tokens." }
                 }
@@ -181,6 +189,186 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "probe_remote": { "type": "boolean", "description": "Actively probe remote TCP reachability when true." },
                     "warmup": { "type": "boolean", "description": "Pre-warm the pinned default local model worker when true." }
+                }
+            }
+        },
+        {
+            "name": "engine_run",
+            "description": "Execute jero-engine standalone or distributed (remote_full / layer_split over mTLS) with full cluster, threads, affinity, coord, memory_mode, recurrent loop/KV, and sampling controls.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["prompt"],
+                "properties": {
+                    "prompt": { "type": "string" },
+                    "model": { "type": "string" },
+                    "cluster": { "type": "string", "enum": ["auto", "x100", "a100", "m5", "m5-all", "m5-super", "m5-perf", "m5-eff"] },
+                    "threads": { "type": "integer", "minimum": 1 },
+                    "affinity": { "type": "string" },
+                    "coord": { "type": "string", "enum": ["rayon", "spin", "futex"] },
+                    "memory_mode": { "type": "string", "enum": ["mlock", "auto", "mmap"] },
+                    "no_mlock": { "type": "boolean" },
+                    "memlock_limit": { "type": "integer", "minimum": 1 },
+                    "recurrent_loops": { "type": "integer", "minimum": 1, "maximum": 4 },
+                    "recurrent_kv_mode": { "type": "string", "enum": ["per_loop", "last_loop"] },
+                    "n_ctx": { "type": "integer", "minimum": 16 },
+                    "max_tokens": { "type": "integer", "minimum": 1 },
+                    "repeat_penalty_millis": { "type": "integer", "minimum": 1000, "maximum": 2000 },
+                    "raw_prompt": { "type": "boolean" },
+                    "ignore_eos": { "type": "boolean" },
+                    "distributed_mode": { "type": "string", "enum": ["none", "remote_full", "layer_split"] },
+                    "peer_addr": { "type": "string" },
+                    "layer_split": { "type": "integer", "minimum": 1 },
+                    "local_layers": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "engine_bench",
+            "description": "Execute jero-diag benchmarking, synthetic matrix calibration, parity dumps, media parity checks, or open-source evaluation suites, returning a compact metric digest.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mode": { "type": "string", "enum": ["benchmark", "synthetic_matrix", "parity_dump", "media_parity", "eval_suite"] },
+                    "model": { "type": "string" },
+                    "prompt": { "type": "string" },
+                    "cluster": { "type": "string", "enum": ["auto", "both", "x100", "a100", "m5", "m5-all", "m5-super", "m5-perf", "m5-eff"] },
+                    "phase_policy": { "type": "string" },
+                    "split": { "type": "string", "enum": ["phase", "op", "row"] },
+                    "ime": { "type": "boolean" },
+                    "threads": { "type": "integer", "minimum": 1 },
+                    "cores": { "type": "string" },
+                    "coord": { "type": "string", "enum": ["rayon", "spin", "futex"] },
+                    "recurrent_loops": { "type": "integer", "minimum": 1, "maximum": 4 },
+                    "recurrent_kv_mode": { "type": "string", "enum": ["per_loop", "last_loop"] },
+                    "n_ctx": { "type": "integer", "minimum": 16 },
+                    "max_tokens": { "type": "integer", "minimum": 1 },
+                    "repeat": { "type": "integer", "minimum": 1 },
+                    "no_mlock": { "type": "boolean" },
+                    "media_kind": { "type": "string", "enum": ["audio", "music", "image", "svg", "video", "glb"] },
+                    "seed": { "type": "integer", "minimum": 0 },
+                    "eval_suite": { "type": "string", "enum": ["mmlu_pro", "gsm8k", "humaneval", "ifeval", "truthfulqa", "all"] },
+                    "eval_dataset": { "type": "string" },
+                    "reference_baseline": { "type": "string" },
+                    "output_dir": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "deep_research",
+            "description": "Local deep-research toolkit supporting cross-encoder reranking, dense embeddings, extractive QA, zero-shot classification, and cited research briefs over files or inline documents.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "operation": { "type": "string", "enum": ["rerank", "embed", "extractive_qa", "zero_shot", "research_brief"] },
+                    "query": { "type": "string" },
+                    "documents": { "type": "array", "items": { "type": "string" } },
+                    "inputs": { "type": "array", "items": { "type": "string" } },
+                    "context": { "type": "string" },
+                    "text": { "type": "string" },
+                    "path": { "type": "string" },
+                    "pattern": { "type": "string" },
+                    "file_ext": { "type": "string" },
+                    "candidate_labels": { "type": "array", "items": { "type": "string" } },
+                    "top_n": { "type": "integer", "minimum": 1, "maximum": 50 },
+                    "dimensions": { "type": "integer", "minimum": 1 },
+                    "include_vectors": { "type": "boolean" },
+                    "model": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "cad_openscad",
+            "description": "Parametric OpenSCAD CAD synthesis, Manifold DFM verification, volumetric STL revision diffing, and build-plate nesting via isolated in-process CAD routes.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "operation": { "type": "string", "enum": ["synthesize", "verify_dfm", "diff", "nest"] },
+                    "revision_id": { "type": "string" },
+                    "parent_revision_id": { "type": "string" },
+                    "parent_source_sha256": { "type": "string" },
+                    "scad_source": { "type": "string" },
+                    "scad_path": { "type": "string" },
+                    "prompt": { "type": "string" },
+                    "material": { "type": "string" },
+                    "nozzle_mm": { "type": "number" },
+                    "layer_height_mm": { "type": "number" },
+                    "triangles": { "type": "array" },
+                    "compiler_log": { "type": "string" },
+                    "payload": { "type": "object" },
+                    "output_dir": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "media_studio",
+            "description": "Local image generation/editing/upscaling, XSS-sanitized SVG generation, async video and 3D mesh/splat generation, and spatial vision (detection, segmentation, depth, OCR).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "modality": { "type": "string", "enum": ["image_generate", "image_edit", "image_upscale", "svg_generate", "video_generate", "mesh_3d_generate", "vision_analyze"] },
+                    "vision_task": { "type": "string", "enum": ["detections", "segmentations", "depth", "ocr"] },
+                    "prompt": { "type": "string" },
+                    "input_image_path": { "type": "string" },
+                    "image_data_uri": { "type": "string" },
+                    "candidate_svg": { "type": "string" },
+                    "size": { "type": "string" },
+                    "width": { "type": "integer", "minimum": 16 },
+                    "height": { "type": "integer", "minimum": 16 },
+                    "num_frames": { "type": "integer", "minimum": 1, "maximum": 240 },
+                    "fps": { "type": "integer", "minimum": 1, "maximum": 60 },
+                    "scale": { "type": "integer", "enum": [2, 4] },
+                    "format": { "type": "string" },
+                    "seed": { "type": "integer", "minimum": 0 },
+                    "steps": { "type": "integer", "minimum": 1, "maximum": 100 },
+                    "output_path": { "type": "string" },
+                    "model": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "speech_audio",
+            "description": "Local TTS speech synthesis, audio/music generation, Whisper transcription/translation, speaker diarization, 4-stem separation, and spoiler-bounded literature narration.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "operation": { "type": "string", "enum": ["tts", "transcribe", "translate", "audio_generate", "diarize", "separate_stems", "narrate"] },
+                    "text": { "type": "string" },
+                    "prompt": { "type": "string" },
+                    "path": { "type": "string" },
+                    "input_audio_path": { "type": "string" },
+                    "audio_base64": { "type": "string" },
+                    "voice": { "type": "string", "enum": ["alloy", "echo", "fable", "onyx", "nova", "shimmer"] },
+                    "response_format": { "type": "string", "enum": ["wav", "pcm", "flac"] },
+                    "speed": { "type": "number", "minimum": 0.25, "maximum": 4.0 },
+                    "duration_seconds": { "type": "number", "maximum": 30.0 },
+                    "seed": { "type": "integer", "minimum": 0 },
+                    "steps": { "type": "integer", "minimum": 1, "maximum": 100 },
+                    "work_id": { "type": "string" },
+                    "max_chapter": { "type": "integer", "minimum": 0 },
+                    "max_paragraph": { "type": "integer", "minimum": 0 },
+                    "segments": { "type": "array" },
+                    "output_path": { "type": "string" },
+                    "model": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "decision_plan",
+            "description": "Local operations research and decision toolkit: DAG job-shop scheduling, CVRP routing, tabular/graph/protein/PDE machine inference, guardrail auditing, and robotics SE(3) envelope checks.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "operation": { "type": "string", "enum": ["dag_schedule", "route_cvrp", "machine_infer", "guardrail_audit", "robotics_act"] },
+                    "tasks": { "type": "array" },
+                    "num_workers": { "type": "integer", "minimum": 1 },
+                    "vrp": { "type": "object" },
+                    "time_budget_ms": { "type": "integer", "minimum": 1 },
+                    "text": { "type": "string" },
+                    "path": { "type": "string" },
+                    "tool_calls_json": { "type": "string" },
+                    "threshold": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+                    "payload": { "type": "object" },
+                    "model": { "type": "string" }
                 }
             }
         }
@@ -207,6 +395,34 @@ fn handle_tool_call(router: &mut FleetRouter, params: &Value) -> Value {
                 &serde_json::to_string_pretty(&snapshot).unwrap_or_else(|_| snapshot.to_string()),
             )
         }
+        "engine_run" => match run_engine_cli(router, args) {
+            Ok(text) => tool_ok(&text),
+            Err(e) => tool_err(&e),
+        },
+        "engine_bench" => match run_engine_bench(router, args) {
+            Ok(text) => tool_ok(&text),
+            Err(e) => tool_err(&e),
+        },
+        "deep_research" => match call_deep_research(router, args) {
+            Ok(text) => tool_ok(&text),
+            Err(e) => tool_err(&e),
+        },
+        "cad_openscad" => match call_cad_openscad(router, args) {
+            Ok(text) => tool_ok(&text),
+            Err(e) => tool_err(&e),
+        },
+        "media_studio" => match call_media_studio(router, args) {
+            Ok(text) => tool_ok(&text),
+            Err(e) => tool_err(&e),
+        },
+        "speech_audio" => match call_speech_audio(router, args) {
+            Ok(text) => tool_ok(&text),
+            Err(e) => tool_err(&e),
+        },
+        "decision_plan" => match call_decision_plan(router, args) {
+            Ok(text) => tool_ok(&text),
+            Err(e) => tool_err(&e),
+        },
         other => tool_err(&format!("unknown tool `{other}`")),
     }
 }
@@ -317,6 +533,9 @@ fn call_summarize(router: &mut FleetRouter, args: &Value) -> Value {
             prefer_host: None,
             model,
             enable_thinking,
+            repeat_penalty_millis: None,
+            raw_prompt: None,
+            ignore_eos: None,
             max_tokens,
         },
     ) {
@@ -361,6 +580,12 @@ fn call_local_assist(router: &mut FleetRouter, args: &Value) -> Value {
         .and_then(Value::as_u64)
         .and_then(|v| usize::try_from(v).ok())
         .unwrap_or(0);
+    let repeat_penalty_millis = args
+        .get("repeat_penalty_millis")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok());
+    let raw_prompt = args.get("raw_prompt").and_then(Value::as_bool);
+    let ignore_eos = args.get("ignore_eos").and_then(Value::as_bool);
     match router.assist(
         "local_assist",
         &AssistRequest {
@@ -370,6 +595,9 @@ fn call_local_assist(router: &mut FleetRouter, args: &Value) -> Value {
             prefer_host,
             model,
             enable_thinking,
+            repeat_penalty_millis,
+            raw_prompt,
+            ignore_eos,
             max_tokens,
         },
     ) {

@@ -112,6 +112,10 @@ pub enum TaskKind {
     PrDraft,
     /// Hunk-aware code review identifying defects, edge cases, and minimal fixes.
     CodeReview,
+    /// Conversational Q&A and interactive chat turns.
+    Chat,
+    /// Multi-step execution planning, architecture decomposition, and task sequencing.
+    Planning,
     /// Deeper architectural reasoning, audit, or root-cause analysis.
     DeepReasoning,
     /// Explicit multi-host layer-split pipeline execution.
@@ -127,6 +131,8 @@ impl TaskKind {
             Some("fast_summary" | "fast-summary" | "summary" | "summarize") => Self::FastSummary,
             Some("code_explain" | "code-explain" | "code" | "explain") => Self::CodeExplain,
             Some("code_review" | "code-review" | "review" | "diff_review") => Self::CodeReview,
+            Some("chat" | "conversation") => Self::Chat,
+            Some("planning" | "plan" | "architecture") => Self::Planning,
             Some("pr_draft" | "pr-draft" | "pr") => Self::PrDraft,
             Some("deep_reasoning" | "deep-reasoning" | "reasoning" | "deep" | "audit") => {
                 Self::DeepReasoning
@@ -147,13 +153,15 @@ impl TaskKind {
             Self::FastSummary => "fast_summary",
             Self::CodeExplain => "code_explain",
             Self::CodeReview => "code_review",
+            Self::Chat => "chat",
+            Self::Planning => "planning",
             Self::PrDraft => "pr_draft",
             Self::DeepReasoning => "deep_reasoning",
             Self::DistributedPipeline => "distributed_pipeline",
         }
     }
 
-    /// Returns `true` for coding, diff, log, or reasoning tasks where `\nUser:` / `\nTask:` must
+    /// Returns `true` for coding, diff, log, planning, or reasoning tasks where `\nUser:` / `\nTask:` must
     /// not truncate answers mid-output.
     #[must_use]
     pub const fn preserves_code_markers(self) -> bool {
@@ -162,6 +170,7 @@ impl TaskKind {
             Self::CodeExplain
                 | Self::CodeReview
                 | Self::LogTriage
+                | Self::Planning
                 | Self::PrDraft
                 | Self::DeepReasoning
         )
@@ -503,8 +512,38 @@ pub struct AssistRequest<'a> {
     pub model: Option<&'a str>,
     /// Optional thinking-mode override (`None` = `true` for `DeepReasoning`, else profile/false).
     pub enable_thinking: Option<bool>,
+    /// Optional deterministic repetition penalty override in milli-units (`1000` = disabled).
+    pub repeat_penalty_millis: Option<u32>,
+    /// Optional flag skipping family chat-template framing when `true`.
+    pub raw_prompt: Option<bool>,
+    /// Optional flag continuing past EOS/EOT stop tokens until `max_tokens`.
+    pub ignore_eos: Option<bool>,
     /// Maximum tokens requested from the selected backend.
     pub max_tokens: usize,
+}
+
+impl<'a> AssistRequest<'a> {
+    /// Convenience constructor with default generation overrides (`None`).
+    #[must_use]
+    pub const fn simple(
+        task_kind: TaskKind,
+        instruction: &'a str,
+        input: &'a str,
+        max_tokens: usize,
+    ) -> Self {
+        Self {
+            task_kind,
+            instruction,
+            input,
+            prefer_host: None,
+            model: None,
+            enable_thinking: None,
+            repeat_penalty_millis: None,
+            raw_prompt: None,
+            ignore_eos: None,
+            max_tokens,
+        }
+    }
 }
 
 /// Structured outcome from [`FleetRouter::assist`].
@@ -583,6 +622,7 @@ pub struct FleetRouter {
     active_locals: Vec<ManagedLocalEngine>,
     active_remote_bridge: Option<ManagedLocalEngine>,
     active_distributed_bridge: Option<ManagedLocalEngine>,
+    factory: Option<crate::mcp::factory::FactoryDispatcher>,
     last_swap: Option<Instant>,
     ledger: TokenLedger,
     counters: RouterCounters,
@@ -612,10 +652,85 @@ impl FleetRouter {
             active_locals: Vec::new(),
             active_remote_bridge: None,
             active_distributed_bridge: None,
+            factory: None,
             last_swap: None,
             ledger: TokenLedger::default(),
             counters: RouterCounters::default(),
         }
+    }
+
+    /// Returns a reference to the active router configuration.
+    #[must_use]
+    pub const fn config(&self) -> &McpRouterConfig {
+        &self.config
+    }
+
+    /// Resolves a model alias, filename stem, or explicit path to a filesystem model path.
+    ///
+    /// # Errors
+    /// Returns an error string when no matching local/remote model path is configured or found.
+    pub fn resolve_model_path(&self, alias_or_path: Option<&str>) -> Result<PathBuf, String> {
+        if let Some(raw) = alias_or_path.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(idx) = self.find_local_profile_index(raw) {
+                return Ok(self.config.local_models[idx].model_path.clone());
+            }
+            let path = PathBuf::from(raw);
+            if path.exists() {
+                return Ok(path);
+            }
+            return Err(format!("unknown model alias or missing path `{raw}`"));
+        }
+        if let Some(idx) = self.default_local_profile_index() {
+            return Ok(self.config.local_models[idx].model_path.clone());
+        }
+        if let Some(ref peer) = self.config.remote_peer
+            && let RemoteTransport::JeroRpc {
+                ref local_model_path,
+                ..
+            } = peer.transport
+        {
+            return Ok(local_model_path.clone());
+        }
+        if let Some(ref dist) = self.config.distributed_pipeline {
+            return Ok(dist.model_path.clone());
+        }
+        Err("no default model path configured".to_owned())
+    }
+
+    /// Resolves the sibling `jero-diag` binary next to `engine_bin`, falling back to `PATH`.
+    #[must_use]
+    pub fn resolve_diag_bin(&self) -> PathBuf {
+        if let Some(parent) = self.config.engine_bin.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let sibling = parent.join("jero-diag");
+            if sibling.exists() {
+                return sibling;
+            }
+        }
+        PathBuf::from("jero-diag")
+    }
+
+    /// Returns the default artifact output directory for a factory domain subdirectory.
+    #[must_use]
+    pub fn default_output_dir(&self, subdir: &str) -> PathBuf {
+        let base = env_path("JERO_FACTORY_OUTPUT_DIR")
+            .or_else(|| env_path("PLUGIN_DATA"))
+            .unwrap_or_else(|| std::env::temp_dir().join("jero-factory"));
+        base.join(subdir)
+    }
+
+    /// Lazily initializes and returns the in-process multimodal [`crate::mcp::factory::FactoryDispatcher`].
+    ///
+    /// # Errors
+    /// Returns a descriptive error string if the local Tokio runtime or control-plane runtime fails.
+    pub fn factory_mut(&mut self) -> Result<&mut crate::mcp::factory::FactoryDispatcher, String> {
+        if self.factory.is_none() {
+            self.factory = Some(crate::mcp::factory::FactoryDispatcher::new()?);
+        }
+        self.factory
+            .as_mut()
+            .ok_or_else(|| "factory dispatcher initialization failed".to_owned())
     }
 
     /// Returns a reference to the cumulative [`TokenLedger`].
@@ -747,6 +862,11 @@ impl FleetRouter {
             &prefer,
             req.model,
             effective_thinking,
+            GenOverrides {
+                repeat_penalty_millis: req.repeat_penalty_millis,
+                raw_prompt: req.raw_prompt,
+                ignore_eos: req.ignore_eos,
+            },
             req.instruction,
             &digested_input,
             gen_max_tokens,
@@ -846,6 +966,9 @@ impl FleetRouter {
         let total = self.ledger.total();
         json!({
             "residency_policy": self.config.residency.policy.as_str(),
+            "factory_tools_count": 12,
+            "engine_bin_exists": self.config.engine_bin.exists(),
+            "diag_bin_exists": self.resolve_diag_bin().exists(),
             "max_local_resident_models": self.config.residency.max_local_resident_models,
             "min_swap_interval_secs": self.config.residency.min_swap_interval_secs,
             "min_free_ram_mib": self.config.residency.min_free_ram_mib,
@@ -887,6 +1010,7 @@ impl FleetRouter {
         prefer_host: &str,
         model_override: Option<&str>,
         enable_thinking: bool,
+        overrides: GenOverrides,
         instruction: &str,
         input: &str,
         max_tokens: usize,
@@ -907,6 +1031,7 @@ impl FleetRouter {
                 &dist,
                 task_kind,
                 enable_thinking,
+                overrides,
                 instruction,
                 &dist_chunks,
                 max_tokens,
@@ -946,6 +1071,7 @@ impl FleetRouter {
                 &peer,
                 task_kind,
                 enable_thinking,
+                overrides,
                 instruction,
                 &remote_chunks,
                 max_tokens,
@@ -971,6 +1097,7 @@ impl FleetRouter {
                         task_kind,
                         model_override,
                         enable_thinking,
+                        overrides,
                         instruction,
                         &local_chunks,
                         max_tokens,
@@ -984,6 +1111,7 @@ impl FleetRouter {
             task_kind,
             model_override,
             enable_thinking,
+            overrides,
             instruction,
             &local_chunks,
             max_tokens,
@@ -1047,11 +1175,13 @@ impl FleetRouter {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn invoke_distributed_bridge(
         &mut self,
         dist: &DistributedPipelineProfile,
         task_kind: TaskKind,
         enable_thinking: bool,
+        overrides: GenOverrides,
         instruction: &str,
         chunks: &[String],
         max_tokens: usize,
@@ -1090,6 +1220,7 @@ impl FleetRouter {
                 &model_id,
                 task_kind,
                 enable_thinking,
+                overrides,
                 instruction,
                 chunks,
                 max_tokens,
@@ -1114,11 +1245,13 @@ impl FleetRouter {
         Err("distributed bridge retry exhausted".to_owned())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn invoke_remote_map_reduce(
         &mut self,
         peer: &RemotePeerConfig,
         task_kind: TaskKind,
         enable_thinking: bool,
+        overrides: GenOverrides,
         instruction: &str,
         chunks: &[String],
         max_tokens: usize,
@@ -1137,6 +1270,7 @@ impl FleetRouter {
                     model_id,
                     task_kind,
                     enable_thinking,
+                    overrides,
                     instruction,
                     chunks,
                     max_tokens,
@@ -1184,6 +1318,7 @@ impl FleetRouter {
                         &model_id,
                         task_kind,
                         enable_thinking,
+                        overrides,
                         instruction,
                         chunks,
                         max_tokens,
@@ -1210,11 +1345,13 @@ impl FleetRouter {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn invoke_local_map_reduce(
         &mut self,
         task_kind: TaskKind,
         model_override: Option<&str>,
         enable_thinking: bool,
+        overrides: GenOverrides,
         instruction: &str,
         chunks: &[String],
         max_tokens: usize,
@@ -1230,6 +1367,7 @@ impl FleetRouter {
             &model_id,
             task_kind,
             enable_thinking,
+            overrides,
             instruction,
             chunks,
             max_tokens,
@@ -1373,10 +1511,12 @@ impl FleetRouter {
             }
         }
 
-        let spawn_idx = match self.config.residency.policy {
-            ResidencyPolicy::DualHostSplit | ResidencyPolicy::SinglePinned => default_idx,
-            ResidencyPolicy::BoundedLru => desired_idx,
-        };
+        let spawn_idx = select_cold_start_spawn_idx(
+            self.config.residency.policy,
+            default_idx,
+            desired_idx,
+            explicit_idx.is_some(),
+        );
         let profile = self.config.local_models[spawn_idx].clone();
         let engine = spawn_warm_local_engine(
             &self.config.engine_bin,
@@ -1464,6 +1604,10 @@ fn role_system_prompt(task_kind: TaskKind) -> &'static str {
         }
         TaskKind::CodeReview => {
             "Review the diff hunk by hunk. Cite exact file:line or hunk locations, concrete bugs, edge cases, and minimal fixes in objective peer-engineering tone."
+        }
+        TaskKind::Chat => "Respond concisely, accurately, and directly.",
+        TaskKind::Planning => {
+            "Produce a structured execution plan with clear milestones, dependencies, verification gates, and risk tradeoffs."
         }
         TaskKind::PrDraft => {
             "Draft a concise, objective PR summary noting changes and verification."
@@ -1621,12 +1765,35 @@ impl StderrTail {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct GenOverrides {
+    repeat_penalty_millis: Option<u32>,
+    raw_prompt: Option<bool>,
+    ignore_eos: Option<bool>,
+}
+
+const fn select_cold_start_spawn_idx(
+    policy: ResidencyPolicy,
+    default_idx: usize,
+    desired_idx: usize,
+    has_explicit_override: bool,
+) -> usize {
+    if has_explicit_override {
+        return desired_idx;
+    }
+    match policy {
+        ResidencyPolicy::DualHostSplit | ResidencyPolicy::SinglePinned => default_idx,
+        ResidencyPolicy::BoundedLru => desired_idx,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn invoke_openai_map_reduce(
     base_url: &str,
     model_id: &str,
     task_kind: TaskKind,
     enable_thinking: bool,
+    overrides: GenOverrides,
     instruction: &str,
     chunks: &[String],
     max_tokens: usize,
@@ -1642,6 +1809,7 @@ fn invoke_openai_map_reduce(
             model_id,
             task_kind,
             enable_thinking,
+            overrides,
             sys_prompt,
             &user_prompt,
             max_tokens,
@@ -1663,6 +1831,7 @@ fn invoke_openai_map_reduce(
             model_id,
             task_kind,
             false,
+            overrides,
             sys_prompt,
             &user_prompt,
             max_tokens.min(192),
@@ -1678,6 +1847,7 @@ fn invoke_openai_map_reduce(
         model_id,
         task_kind,
         enable_thinking,
+        overrides,
         sys_prompt,
         &final_user,
         max_tokens,
@@ -2092,12 +2262,13 @@ fn build_tls_client_config(tls: &TlsClientPaths) -> Result<Arc<ClientConfig>, St
     Ok(Arc::new(config))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn call_openai_http(
     base_url: &str,
     model_id: &str,
     task_kind: TaskKind,
     enable_thinking: bool,
+    overrides: GenOverrides,
     system_prompt: &str,
     user_prompt: &str,
     max_tokens: usize,
@@ -2139,19 +2310,30 @@ fn call_openai_http(
             "<turn|>",
         ]
     };
-    let body = json!({
+    let repeat_penalty = overrides
+        .repeat_penalty_millis
+        .map_or(1.1_f64, |ms| f64::from(ms) / 1000.0);
+    let mut payload = json!({
         "model": model_id,
         "messages": [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt}
         ],
         "max_tokens": max_tokens,
-        "repeat_penalty": 1.1,
+        "repeat_penalty": repeat_penalty,
         "stop": stops,
         "chat_template_kwargs": { "enable_thinking": enable_thinking },
         "stream": false,
-    })
-    .to_string();
+    });
+    if let Some(obj) = payload.as_object_mut() {
+        if let Some(raw) = overrides.raw_prompt {
+            obj.insert("raw_prompt".to_owned(), json!(raw));
+        }
+        if let Some(ignore) = overrides.ignore_eos {
+            obj.insert("ignore_eos".to_owned(), json!(ignore));
+        }
+    }
+    let body = payload.to_string();
     let req = format!(
         "POST {path} HTTP/1.1\r\nHost: {}:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         parsed.host,
@@ -2530,5 +2712,24 @@ mod tests {
         assert_eq!(effective_generation_max_tokens(512, true), 1280);
         assert_eq!(effective_generation_max_tokens(1500, true), 2048);
         assert_eq!(effective_generation_max_tokens(2048, true), 2048);
+    }
+
+    #[test]
+    fn chat_planning_kinds_and_cold_start_explicit_override() {
+        assert_eq!(TaskKind::parse(Some("chat")), TaskKind::Chat);
+        assert_eq!(TaskKind::parse(Some("planning")), TaskKind::Planning);
+        assert!(TaskKind::Planning.preserves_code_markers());
+        assert_eq!(
+            select_cold_start_spawn_idx(ResidencyPolicy::DualHostSplit, 0, 1, true),
+            1
+        );
+        assert_eq!(
+            select_cold_start_spawn_idx(ResidencyPolicy::DualHostSplit, 0, 1, false),
+            0
+        );
+        assert_eq!(
+            select_cold_start_spawn_idx(ResidencyPolicy::BoundedLru, 0, 1, false),
+            1
+        );
     }
 }
