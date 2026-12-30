@@ -87,7 +87,19 @@ pub fn grep_context(content: &str, opts: &GrepOptions) -> GrepResult {
     }
 
     if hit_indices.is_empty() {
-        let text = format!("(no matches for `{}`)", opts.pattern);
+        let has_regex_meta = [
+            ".*", "\\w", "\\d", "\\s", "[", "]", "(", ")", "+", "?", "{", "}",
+        ]
+        .iter()
+        .any(|tok| opts.pattern.contains(tok));
+        let text = if has_regex_meta {
+            format!(
+                "(no matches for `{}`; hint: grep_context matches literal substrings, `|` alternation, and `^`/`$` anchors rather than regex syntax)",
+                opts.pattern
+            )
+        } else {
+            format!("(no matches for `{}`)", opts.pattern)
+        };
         return GrepResult {
             stats: TokenStats::from_texts(content, &text),
             text,

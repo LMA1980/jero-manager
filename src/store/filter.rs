@@ -345,6 +345,45 @@ static BUILTIN_RECIPES: LazyLock<RwLock<HashMap<String, RecipeDescriptor>>> = La
             special_tokens: Some(gemma4_stop),
         },
     );
+    map.insert(
+        "gemma3n@1.0.0".to_owned(),
+        RecipeDescriptor {
+            architecture_id: "gemma3n",
+            recipe_version: "1.0.0",
+            supported_quants: &[
+                "Q4_0", "Q4_K_M", "Q5_K", "Q6_K", "Q8_0", "F32", "F16", "BF16",
+            ],
+            target_layouts: &["native", "ime_tile_8x16"],
+            default_chat_template: Some(gemma_template.clone()),
+            special_tokens: Some(gemma_stop.clone()),
+        },
+    );
+    let dory2_template = ChatTemplate::new(Some(
+        "<|im_start|>user\n<|im_end|>\n<|im_start|>assistant\n{%- set medium_effort = false -%}{%- if enable_thinking -%}<think>\n{%- else -%}<think></think>{%- endif %}".to_owned(),
+    ));
+    let dory2_stop = SpecialTokens {
+        bos_token_id: Some(1),
+        eos_token_id: Some(11),
+        eot_token_id: Some(11),
+        add_bos_token: false,
+        stop_tokens: vec![11],
+        stop_sequences: vec!["<|im_end|>".to_owned()],
+        ..Default::default()
+    };
+    map.insert(
+        "dory2@1.0.0".to_owned(),
+        RecipeDescriptor {
+            architecture_id: "dory2",
+            recipe_version: "1.0.0",
+            supported_quants: &[
+                "Q4_0", "Q4_K_M", "Q5_K", "Q6_K", "Q8_0", "IQ3_XXS", "IQ4_XS", "F32", "F16",
+                "BF16", "NVFP4", "MXFP8",
+            ],
+            target_layouts: &["native", "ime_tile_8x16"],
+            default_chat_template: Some(dory2_template),
+            special_tokens: Some(dory2_stop),
+        },
+    );
 
     // 10. Single-pass zero-KV bidirectional encoder classifiers ("modernbert", "bert")
     for arch in ["modernbert", "bert"] {

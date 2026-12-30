@@ -17,6 +17,10 @@ name = "jero-manager-gc"
 path = "src/bin/jero-manager-gc.rs"
 
 [[bin]]
+name = "jero-store"
+path = "src/bin/jero-manager-gc.rs"
+
+[[bin]]
 name = "k3-store"
 path = "src/bin/jero-manager-gc.rs"
 

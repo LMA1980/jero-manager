@@ -68,6 +68,70 @@ pub fn load_input(path: Option<&str>, text: Option<&str>) -> Result<String, Inpu
     }
 }
 
+/// Resolves tool input from `path` (optionally sliced by 1-indexed inclusive `start_line..=end_line`),
+/// inline `text`, or both combined (`path` contents followed by inline `text`).
+///
+/// # Errors
+/// Returns [`InputError`] when neither source is given, the file cannot be read, or the input
+/// exceeds [`MAX_INPUT_BYTES`].
+pub fn load_input_with_range(
+    path: Option<&str>,
+    text: Option<&str>,
+    start_line: Option<usize>,
+    end_line: Option<usize>,
+) -> Result<String, InputError> {
+    let path = path.filter(|p| !p.trim().is_empty());
+    let file_part = match path {
+        Some(p) => {
+            let raw = read_file_lossy(Path::new(p))?;
+            Some(slice_line_range(&raw, start_line, end_line))
+        }
+        None => None,
+    };
+    let text_part = text.map(|t| {
+        let bytes = u64::try_from(t.len()).unwrap_or(u64::MAX);
+        if bytes > MAX_INPUT_BYTES {
+            Err(InputError::TooLarge { bytes })
+        } else {
+            Ok(t)
+        }
+    });
+    match (file_part, text_part) {
+        (None, None) => Err(InputError::Missing),
+        (Some(f), None) => Ok(f),
+        (None, Some(t)) => Ok(slice_line_range(t?, start_line, end_line)),
+        (Some(f), Some(t)) => {
+            let t = t?;
+            if t.trim().is_empty() {
+                Ok(f)
+            } else {
+                Ok(format!("{f}\n\n---\n\n{t}"))
+            }
+        }
+    }
+}
+
+fn slice_line_range(content: &str, start_line: Option<usize>, end_line: Option<usize>) -> String {
+    if start_line.is_none() && end_line.is_none() {
+        return content.to_owned();
+    }
+    let start = start_line.unwrap_or(1).max(1);
+    let end = end_line.unwrap_or(usize::MAX).max(start);
+    let mut out = String::new();
+    for (idx, line) in content.lines().enumerate() {
+        let ln = idx + 1;
+        if ln < start {
+            continue;
+        }
+        if ln > end {
+            break;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
 fn read_file_lossy(path: &Path) -> Result<String, InputError> {
     let io_err = |e: std::io::Error| InputError::Io {
         path: path.display().to_string(),

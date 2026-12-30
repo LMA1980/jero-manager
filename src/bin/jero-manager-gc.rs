@@ -25,6 +25,7 @@ fn print_usage() {
          Options:\n  \
            --store-root <path>          Path to store root directory (default: /var/lib/jero-runner or $JERO_STORE_ROOT)\n  \
            --json                       Format output as JSON\n  \
+           -V, --version                Display version information\n  \
            -h, --help                   Display this help message"
     );
 }
@@ -71,6 +72,14 @@ fn main() -> ExitCode {
         match args[i].as_str() {
             "-h" | "--help" => {
                 print_usage();
+                return ExitCode::SUCCESS;
+            }
+            "-V" | "--version" => {
+                let bin_name = Path::new(&args[0])
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("jero-store");
+                println!("{bin_name} {}", env!("CARGO_PKG_VERSION"));
                 return ExitCode::SUCCESS;
             }
             "--json" => {

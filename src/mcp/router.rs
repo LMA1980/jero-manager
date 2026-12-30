@@ -110,6 +110,8 @@ pub enum TaskKind {
     CodeExplain,
     /// Draft commit messages, changelogs, or PR descriptions.
     PrDraft,
+    /// Hunk-aware code review identifying defects, edge cases, and minimal fixes.
+    CodeReview,
     /// Deeper architectural reasoning, audit, or root-cause analysis.
     DeepReasoning,
     /// Explicit multi-host layer-split pipeline execution.
@@ -124,6 +126,7 @@ impl TaskKind {
             Some("log_triage" | "log-triage" | "log" | "triage") => Self::LogTriage,
             Some("fast_summary" | "fast-summary" | "summary" | "summarize") => Self::FastSummary,
             Some("code_explain" | "code-explain" | "code" | "explain") => Self::CodeExplain,
+            Some("code_review" | "code-review" | "review" | "diff_review") => Self::CodeReview,
             Some("pr_draft" | "pr-draft" | "pr") => Self::PrDraft,
             Some("deep_reasoning" | "deep-reasoning" | "reasoning" | "deep" | "audit") => {
                 Self::DeepReasoning
@@ -143,10 +146,25 @@ impl TaskKind {
             Self::LogTriage => "log_triage",
             Self::FastSummary => "fast_summary",
             Self::CodeExplain => "code_explain",
+            Self::CodeReview => "code_review",
             Self::PrDraft => "pr_draft",
             Self::DeepReasoning => "deep_reasoning",
             Self::DistributedPipeline => "distributed_pipeline",
         }
+    }
+
+    /// Returns `true` for coding, diff, log, or reasoning tasks where `\nUser:` / `\nTask:` must
+    /// not truncate answers mid-output.
+    #[must_use]
+    pub const fn preserves_code_markers(self) -> bool {
+        matches!(
+            self,
+            Self::CodeExplain
+                | Self::CodeReview
+                | Self::LogTriage
+                | Self::PrDraft
+                | Self::DeepReasoning
+        )
     }
 }
 
@@ -186,6 +204,15 @@ pub struct LocalModelProfile {
     /// Marks this profile as the pinned default under `dual_host_split` / `single_pinned`.
     #[serde(default)]
     pub pinned_default: bool,
+    /// Optional default thinking-mode preference for this profile (`None` = task-driven default).
+    #[serde(default)]
+    pub enable_thinking: Option<bool>,
+    /// Optional recurrent loop override (`1..=4`) passed via `--recurrent-loops`.
+    #[serde(default)]
+    pub recurrent_loops: Option<u32>,
+    /// Optional recurrent KV mode (`per_loop` / `last_loop`) passed via `--recurrent-kv-mode`.
+    #[serde(default)]
+    pub recurrent_kv_mode: Option<String>,
 }
 
 fn default_cluster() -> String {
@@ -417,6 +444,9 @@ impl McpRouterConfig {
                         TaskKind::CodeExplain,
                     ],
                     pinned_default: true,
+                    enable_thinking: None,
+                    recurrent_loops: None,
+                    recurrent_kv_mode: None,
                 },
             );
         }
@@ -469,6 +499,10 @@ pub struct AssistRequest<'a> {
     pub input: &'a str,
     /// Optional host preference: `"auto"`, `"local"`, `"remote"`, or `"distributed"`.
     pub prefer_host: Option<&'a str>,
+    /// Optional local model alias or filename stem override.
+    pub model: Option<&'a str>,
+    /// Optional thinking-mode override (`None` = `true` for `DeepReasoning`, else profile/false).
+    pub enable_thinking: Option<bool>,
     /// Maximum tokens requested from the selected backend.
     pub max_tokens: usize,
 }
@@ -637,6 +671,14 @@ impl FleetRouter {
         ) {
             return TaskKind::PrDraft;
         }
+        if contains_any(input, &["diff --git", "\n@@ ", "\n+++ ", "\n--- "])
+            || contains_any(
+                &lower_inst,
+                &["code review", "review diff", "review patch", "review this"],
+            )
+        {
+            return TaskKind::CodeReview;
+        }
         if contains_any(
             &lower_inst,
             &["explain", "diff", "function", "rust", "refactor", "code"],
@@ -673,11 +715,27 @@ impl FleetRouter {
         } else {
             req.input.to_owned()
         };
-        let max_tokens = if req.max_tokens == 0 {
+        let default_tokens = if effective_kind == TaskKind::DeepReasoning {
+            self.config.default_max_tokens.max(512)
+        } else {
             self.config.default_max_tokens
+        };
+        let max_tokens = if req.max_tokens == 0 {
+            default_tokens
         } else {
             req.max_tokens.min(2048)
         };
+        let effective_thinking = req.enable_thinking.unwrap_or_else(|| {
+            if effective_kind == TaskKind::DeepReasoning {
+                true
+            } else {
+                req.model
+                    .and_then(|m| self.find_local_profile_index(m))
+                    .or_else(|| self.desired_local_profile_index(effective_kind))
+                    .and_then(|i| self.config.local_models[i].enable_thinking)
+                    .unwrap_or(false)
+            }
+        });
         let prefer = req
             .prefer_host
             .map(str::trim)
@@ -686,13 +744,15 @@ impl FleetRouter {
         let (raw_text, backend, chunks_processed, fell_back_to_local) = self.dispatch_with_policy(
             effective_kind,
             &prefer,
+            req.model,
+            effective_thinking,
             req.instruction,
             &digested_input,
             max_tokens,
         )?;
 
         let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
-        let cleaned = clean_model_response(&raw_text);
+        let cleaned = clean_model_response_for_task(&raw_text, effective_kind);
         let stats_source = if req.input.is_empty() {
             req.instruction
         } else {
@@ -819,20 +879,24 @@ impl FleetRouter {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn dispatch_with_policy(
         &mut self,
         task_kind: TaskKind,
         prefer_host: &str,
+        model_override: Option<&str>,
+        enable_thinking: bool,
         instruction: &str,
         input: &str,
         max_tokens: usize,
     ) -> Result<(String, String, usize, bool), String> {
-        let local_ctx = self.target_local_n_ctx(task_kind);
+        let local_ctx = self.target_local_n_ctx(task_kind, model_override);
         let local_chunks =
             adaptive_chunks(input, local_ctx, max_tokens, self.config.max_chunk_chars);
 
         // Explicit distributed pipeline route (warm persistent HTTP bridge).
-        if (prefer_host == "distributed" || task_kind == TaskKind::DistributedPipeline)
+        if model_override.is_none()
+            && (prefer_host == "distributed" || task_kind == TaskKind::DistributedPipeline)
             && let Some(dist) = self.config.distributed_pipeline.clone()
         {
             let t0 = Instant::now();
@@ -841,6 +905,7 @@ impl FleetRouter {
             match self.invoke_distributed_bridge(
                 &dist,
                 task_kind,
+                enable_thinking,
                 instruction,
                 &dist_chunks,
                 max_tokens,
@@ -866,7 +931,8 @@ impl FleetRouter {
             }
         }
 
-        let want_remote = self.should_try_remote(task_kind, prefer_host);
+        let want_remote = (model_override.is_none() || prefer_host == "remote")
+            && self.should_try_remote(task_kind, prefer_host);
         if want_remote && let Some(peer) = self.config.remote_peer.clone() {
             let t0 = Instant::now();
             let remote_ctx = match &peer.transport {
@@ -878,6 +944,7 @@ impl FleetRouter {
             match self.invoke_remote_map_reduce(
                 &peer,
                 task_kind,
+                enable_thinking,
                 instruction,
                 &remote_chunks,
                 max_tokens,
@@ -901,6 +968,8 @@ impl FleetRouter {
                     );
                     let (text, backend, n_chunks) = self.invoke_local_map_reduce(
                         task_kind,
+                        model_override,
+                        enable_thinking,
                         instruction,
                         &local_chunks,
                         max_tokens,
@@ -910,12 +979,42 @@ impl FleetRouter {
             }
         }
 
-        let (text, backend, n_chunks) =
-            self.invoke_local_map_reduce(task_kind, instruction, &local_chunks, max_tokens)?;
+        let (text, backend, n_chunks) = self.invoke_local_map_reduce(
+            task_kind,
+            model_override,
+            enable_thinking,
+            instruction,
+            &local_chunks,
+            max_tokens,
+        )?;
         Ok((text, backend, n_chunks, false))
     }
 
-    fn target_local_n_ctx(&self, task_kind: TaskKind) -> usize {
+    fn find_local_profile_index(&self, selector: &str) -> Option<usize> {
+        let sel = selector.trim().to_ascii_lowercase();
+        if sel.is_empty() {
+            return None;
+        }
+        self.config
+            .local_models
+            .iter()
+            .position(|m| m.alias.to_ascii_lowercase() == sel)
+            .or_else(|| {
+                self.config.local_models.iter().position(|m| {
+                    m.model_path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|stem| stem.to_ascii_lowercase().contains(&sel))
+                })
+            })
+    }
+
+    fn target_local_n_ctx(&self, task_kind: TaskKind, model_override: Option<&str>) -> usize {
+        if let Some(m) = model_override
+            && let Some(idx) = self.find_local_profile_index(m)
+        {
+            return self.config.local_models[idx].n_ctx;
+        }
         if self.config.local_openai_url.is_some() {
             return self
                 .desired_local_profile_index(task_kind)
@@ -951,6 +1050,7 @@ impl FleetRouter {
         &mut self,
         dist: &DistributedPipelineProfile,
         task_kind: TaskKind,
+        enable_thinking: bool,
         instruction: &str,
         chunks: &[String],
         max_tokens: usize,
@@ -988,6 +1088,7 @@ impl FleetRouter {
                 &base_url,
                 &model_id,
                 task_kind,
+                enable_thinking,
                 instruction,
                 chunks,
                 max_tokens,
@@ -1016,6 +1117,7 @@ impl FleetRouter {
         &mut self,
         peer: &RemotePeerConfig,
         task_kind: TaskKind,
+        enable_thinking: bool,
         instruction: &str,
         chunks: &[String],
         max_tokens: usize,
@@ -1033,6 +1135,7 @@ impl FleetRouter {
                     url,
                     model_id,
                     task_kind,
+                    enable_thinking,
                     instruction,
                     chunks,
                     max_tokens,
@@ -1079,6 +1182,7 @@ impl FleetRouter {
                         &base_url,
                         &model_id,
                         task_kind,
+                        enable_thinking,
                         instruction,
                         chunks,
                         max_tokens,
@@ -1108,12 +1212,15 @@ impl FleetRouter {
     fn invoke_local_map_reduce(
         &mut self,
         task_kind: TaskKind,
+        model_override: Option<&str>,
+        enable_thinking: bool,
         instruction: &str,
         chunks: &[String],
         max_tokens: usize,
     ) -> Result<(String, String, usize), String> {
         let t0 = Instant::now();
-        let (base_url, model_id, backend_label) = self.ensure_local_endpoint(task_kind)?;
+        let (base_url, model_id, backend_label) =
+            self.ensure_local_endpoint_for(task_kind, model_override)?;
         let timeout = Duration::from_millis(DEFAULT_REQUEST_TIMEOUT_MS);
         let connect_timeout = Duration::from_millis(DEFAULT_CONNECT_TIMEOUT_MS);
 
@@ -1121,6 +1228,7 @@ impl FleetRouter {
             &base_url,
             &model_id,
             task_kind,
+            enable_thinking,
             instruction,
             chunks,
             max_tokens,
@@ -1133,10 +1241,18 @@ impl FleetRouter {
         Ok((reply, backend_label, n_chunks))
     }
 
-    #[allow(clippy::too_many_lines)]
     fn ensure_local_endpoint(
         &mut self,
         task_kind: TaskKind,
+    ) -> Result<(String, String, String), String> {
+        self.ensure_local_endpoint_for(task_kind, None)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn ensure_local_endpoint_for(
+        &mut self,
+        task_kind: TaskKind,
+        model_override: Option<&str>,
     ) -> Result<(String, String, String), String> {
         if let Some(url) = self.config.local_openai_url.clone() {
             let model_id = self
@@ -1163,7 +1279,15 @@ impl FleetRouter {
 
         self.active_locals.retain_mut(ManagedLocalEngine::is_alive);
 
-        let desired_idx = self.desired_local_profile_index(task_kind).unwrap_or(0);
+        let explicit_idx = model_override.and_then(|m| self.find_local_profile_index(m));
+        if let Some(sel) = model_override
+            && explicit_idx.is_none()
+        {
+            return Err(format!("unknown local model alias or stem `{sel}`"));
+        }
+        let desired_idx = explicit_idx
+            .or_else(|| self.desired_local_profile_index(task_kind))
+            .unwrap_or(0);
         let default_idx = self.default_local_profile_index().unwrap_or(0);
         let max_slots = self.config.residency.max_local_resident_models.max(1);
         let desired_alias = self.config.local_models[desired_idx].alias.clone();
@@ -1337,6 +1461,9 @@ fn role_system_prompt(task_kind: TaskKind) -> &'static str {
         TaskKind::CodeExplain => {
             "Explain the behavior and key invariants concisely in objective peer-engineering tone."
         }
+        TaskKind::CodeReview => {
+            "Review the diff hunk by hunk. Cite exact file:line or hunk locations, concrete bugs, edge cases, and minimal fixes in objective peer-engineering tone."
+        }
         TaskKind::PrDraft => {
             "Draft a concise, objective PR summary noting changes and verification."
         }
@@ -1378,32 +1505,61 @@ pub fn adaptive_chunks(
     split_chunks(input, chunk_size)
 }
 
-/// Strips `<think>...</think>` blocks and trailing chat stop markers from model output.
+/// Strips `<think>...</think>`, Gemma 4 `<|think|>...<|/think|>` / `<|channel>thought...<channel|>`,
+/// and trailing chat stop markers from model output.
 #[must_use]
 pub fn clean_model_response(raw: &str) -> String {
+    clean_model_response_for_task(raw, TaskKind::Auto)
+}
+
+/// Task-aware variant of [`clean_model_response`] that preserves `\nUser:` and `\nTask:` inside
+/// coding, review, log-triage, PR-draft, and reasoning outputs.
+#[must_use]
+pub fn clean_model_response_for_task(raw: &str, task_kind: TaskKind) -> String {
     let mut text = raw.to_owned();
-    while let Some(start) = text.find("<think>") {
-        if let Some(end_rel) = text[start + "<think>".len()..].find("</think>") {
-            let end = start + "<think>".len() + end_rel + "</think>".len();
-            text.replace_range(start..end, "");
-        } else {
-            text.replace_range(start..start + "<think>".len(), "");
+    for (open, close) in [
+        ("<think>", "</think>"),
+        ("<|think|>", "<|/think|>"),
+        ("<|channel>thought", "<channel|>"),
+    ] {
+        while let Some(start) = text.find(open) {
+            if let Some(end_rel) = text[start + open.len()..].find(close) {
+                let end = start + open.len() + end_rel + close.len();
+                text.replace_range(start..end, "");
+            } else {
+                text.replace_range(start..start + open.len(), "");
+            }
+        }
+        if let Some(pos) = text.find(close) {
+            text = text[pos + close.len()..].to_owned();
         }
     }
-    if let Some(pos) = text.find("</think>") {
-        text = text[pos + "</think>".len()..].to_owned();
-    }
-    for marker in [
-        "<|im_end|>",
-        "<|eot_id|>",
-        "<|end|>",
-        "<end_of_turn>",
-        "<|endoftext|>",
-        "<|end_of_text|>",
-        "</s>",
-        "\nTask:",
-        "\nUser:",
-    ] {
+    let markers: &[&str] = if task_kind.preserves_code_markers() {
+        &[
+            "<|im_end|>",
+            "<|eot_id|>",
+            "<|end|>",
+            "<end_of_turn>",
+            "<turn|>",
+            "<|endoftext|>",
+            "<|end_of_text|>",
+            "</s>",
+        ]
+    } else {
+        &[
+            "<|im_end|>",
+            "<|eot_id|>",
+            "<|end|>",
+            "<end_of_turn>",
+            "<turn|>",
+            "<|endoftext|>",
+            "<|end_of_text|>",
+            "</s>",
+            "\nTask:",
+            "\nUser:",
+        ]
+    };
+    for marker in markers {
         if let Some(pos) = text.find(marker) {
             text.truncate(pos);
         }
@@ -1411,11 +1567,54 @@ pub fn clean_model_response(raw: &str) -> String {
     text.trim().to_owned()
 }
 
+struct StderrTail(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl StderrTail {
+    fn spawn(stderr: Option<std::process::ChildStderr>) -> Self {
+        let buf = Arc::new(std::sync::Mutex::new(Vec::new()));
+        if let Some(mut se) = stderr {
+            let shared = Arc::clone(&buf);
+            std::thread::spawn(move || {
+                let mut chunk = [0_u8; 1024];
+                loop {
+                    match se.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if let Ok(mut guard) = shared.lock() {
+                                guard.extend_from_slice(&chunk[..n]);
+                                if guard.len() > 8192 {
+                                    let drop_n = guard.len() - 8192;
+                                    guard.drain(..drop_n);
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+        Self(buf)
+    }
+
+    fn suffix(&self) -> String {
+        let Ok(guard) = self.0.lock() else {
+            return String::new();
+        };
+        let text = String::from_utf8_lossy(&guard);
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            String::new()
+        } else {
+            format!(" | stderr: {trimmed}")
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn invoke_openai_map_reduce(
     base_url: &str,
     model_id: &str,
     task_kind: TaskKind,
+    enable_thinking: bool,
     instruction: &str,
     chunks: &[String],
     max_tokens: usize,
@@ -1429,6 +1628,8 @@ fn invoke_openai_map_reduce(
         let reply = call_openai_http(
             base_url,
             model_id,
+            task_kind,
+            enable_thinking,
             sys_prompt,
             &user_prompt,
             max_tokens,
@@ -1448,6 +1649,8 @@ fn invoke_openai_map_reduce(
         partials.push(call_openai_http(
             base_url,
             model_id,
+            task_kind,
+            false,
             sys_prompt,
             &user_prompt,
             max_tokens.min(192),
@@ -1461,6 +1664,8 @@ fn invoke_openai_map_reduce(
     let reply = call_openai_http(
         base_url,
         model_id,
+        task_kind,
+        enable_thinking,
         sys_prompt,
         &final_user,
         max_tokens,
@@ -1539,9 +1744,15 @@ fn spawn_warm_local_engine(
         .arg(profile.n_ctx.to_string())
         .arg("--no-mlock")
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     if let Some(threads) = profile.threads {
         cmd.arg("--threads").arg(threads.to_string());
+    }
+    if let Some(loops) = profile.recurrent_loops {
+        cmd.arg("--recurrent-loops").arg(loops.to_string());
+    }
+    if let Some(ref mode) = profile.recurrent_kv_mode {
+        cmd.arg("--recurrent-kv-mode").arg(mode);
     }
     let mut child = cmd.spawn().map_err(|e| {
         format!(
@@ -1550,6 +1761,7 @@ fn spawn_warm_local_engine(
             profile.alias
         )
     })?;
+    let stderr_tail = StderrTail::spawn(child.stderr.take());
     let stdout = child
         .stdout
         .take()
@@ -1583,14 +1795,15 @@ fn spawn_warm_local_engine(
         Ok(Err(e)) => {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(e);
+            return Err(format!("{e}{}", stderr_tail.suffix()));
         }
         Err(_) => {
             let _ = child.kill();
             let _ = child.wait();
             return Err(format!(
-                "timed out waiting for jero-engine `{}` to listen on {bind_addr}",
-                profile.alias
+                "timed out waiting for jero-engine `{}` to listen on {bind_addr}{}",
+                profile.alias,
+                stderr_tail.suffix()
             ));
         }
     };
@@ -1641,7 +1854,7 @@ fn spawn_warm_distributed_bridge(
         .arg(n_ctx.to_string())
         .arg("--no-mlock")
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     if let Some(k) = layer_split {
         cmd.arg("--layer-split").arg(k.to_string());
     } else {
@@ -1654,6 +1867,7 @@ fn spawn_warm_distributed_bridge(
             engine_bin.display()
         )
     })?;
+    let stderr_tail = StderrTail::spawn(child.stderr.take());
     let stdout = child
         .stdout
         .take()
@@ -1689,13 +1903,14 @@ fn spawn_warm_distributed_bridge(
         Ok(Err(e)) => {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(e);
+            return Err(format!("{e}{}", stderr_tail.suffix()));
         }
         Err(_) => {
             let _ = child.kill();
             let _ = child.wait();
             return Err(format!(
-                "timed out waiting for {alias} (`{peer_addr}`) to listen on {bind_addr}"
+                "timed out waiting for {alias} (`{peer_addr}`) to listen on {bind_addr}{}",
+                stderr_tail.suffix()
             ));
         }
     };
@@ -1869,6 +2084,8 @@ fn build_tls_client_config(tls: &TlsClientPaths) -> Result<Arc<ClientConfig>, St
 fn call_openai_http(
     base_url: &str,
     model_id: &str,
+    task_kind: TaskKind,
+    enable_thinking: bool,
     system_prompt: &str,
     user_prompt: &str,
     max_tokens: usize,
@@ -1891,6 +2108,25 @@ fn call_openai_http(
     } else {
         format!("{}/v1/chat/completions", parsed.base_path)
     };
+    let stops: &[&str] = if task_kind.preserves_code_markers() {
+        &[
+            "<|im_end|>",
+            "<|eot_id|>",
+            "<|end|>",
+            "<end_of_turn>",
+            "<turn|>",
+        ]
+    } else {
+        &[
+            "\nTask:",
+            "\nUser:",
+            "<|im_end|>",
+            "<|eot_id|>",
+            "<|end|>",
+            "<end_of_turn>",
+            "<turn|>",
+        ]
+    };
     let body = json!({
         "model": model_id,
         "messages": [
@@ -1899,8 +2135,8 @@ fn call_openai_http(
         ],
         "max_tokens": max_tokens,
         "repeat_penalty": 1.1,
-        "stop": ["\nTask:", "\nUser:", "<|im_end|>", "<|eot_id|>", "<|end|>", "<end_of_turn>"],
-        "chat_template_kwargs": { "enable_thinking": false },
+        "stop": stops,
+        "chat_template_kwargs": { "enable_thinking": enable_thinking },
         "stream": false,
     })
     .to_string();
@@ -2169,6 +2405,7 @@ pub fn known_task_kinds() -> HashSet<&'static str> {
         "log_triage",
         "fast_summary",
         "code_explain",
+        "code_review",
         "pr_draft",
         "deep_reasoning",
         "distributed_pipeline",
@@ -2260,6 +2497,17 @@ mod tests {
         assert_eq!(
             clean_model_response("Answer: ok.\nTask: repeat"),
             "Answer: ok."
+        );
+        assert_eq!(
+            clean_model_response_for_task(
+                "<|channel>thought\nplan<channel|>fn main() {\nTask: keep\n}<turn|>",
+                TaskKind::CodeReview
+            ),
+            "fn main() {\nTask: keep\n}"
+        );
+        assert_eq!(
+            clean_model_response_for_task("<|think|>hmm<|/think|>ok<turn|>", TaskKind::CodeExplain),
+            "ok"
         );
     }
 }
