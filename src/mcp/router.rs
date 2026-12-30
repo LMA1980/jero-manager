@@ -134,9 +134,10 @@ impl TaskKind {
             Some("chat" | "conversation") => Self::Chat,
             Some("planning" | "plan" | "architecture") => Self::Planning,
             Some("pr_draft" | "pr-draft" | "pr") => Self::PrDraft,
-            Some("deep_reasoning" | "deep-reasoning" | "reasoning" | "deep" | "audit") => {
-                Self::DeepReasoning
-            }
+            Some(
+                "deep_reasoning" | "deep-reasoning" | "reasoning" | "deep" | "audit" | "thinking"
+                | "think",
+            ) => Self::DeepReasoning,
             Some("distributed_pipeline" | "distributed-pipeline" | "distributed" | "pipeline") => {
                 Self::DistributedPipeline
             }
@@ -384,30 +385,104 @@ impl Default for McpRouterConfig {
     }
 }
 
+fn resolve_user_home_dir() -> Option<PathBuf> {
+    if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+        let p = PathBuf::from(home);
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    #[cfg(unix)]
+    if let Some(user) = std::env::var("USER").ok().filter(|u| !u.trim().is_empty()) {
+        let u = user.trim();
+        for base in ["/Users", "/home"] {
+            let p = Path::new(base).join(u);
+            if p.is_dir() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+fn default_mcp_config_path() -> Option<PathBuf> {
+    resolve_user_home_dir().map(|h| h.join(".config/jero-mcp/config.json"))
+}
+
 fn default_engine_bin() -> PathBuf {
-    if let Some(home) = std::env::var_os("HOME") {
-        let candidate = PathBuf::from(home).join(".local/bin/jero-engine");
+    if let Some(home) = resolve_user_home_dir() {
+        let candidate = home.join(".local/bin/jero-engine");
         if candidate.is_file() {
             return candidate;
         }
     }
+    let sys_candidate = PathBuf::from("/usr/local/bin/jero-engine");
+    if sys_candidate.is_file() {
+        return sys_candidate;
+    }
     PathBuf::from("jero-engine")
 }
 
+fn find_openscad_binary_exists() -> bool {
+    for candidate in [
+        "/opt/homebrew/bin/openscad",
+        "/usr/local/bin/openscad",
+        "/usr/bin/openscad",
+    ] {
+        if Path::new(candidate).is_file() {
+            return true;
+        }
+    }
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            if dir.join("openscad").is_file() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 impl McpRouterConfig {
-    /// Loads router config from `JERO_MCP_CONFIG` (JSON file) if set, then applies env overrides.
+    /// Loads router config from `JERO_MCP_CONFIG` (JSON file) if set, otherwise auto-discovers
+    /// `~/.config/jero-mcp/config.json` (unless `JERO_MCP_NO_DEFAULT_CONFIG` or `JERO_MCP_MODEL` is
+    /// set), then applies env overrides.
     ///
     /// # Errors
     /// Returns a descriptive error string if the config file cannot be read or parsed, or if an
     /// environment override contains an invalid value.
+    #[allow(clippy::too_many_lines)]
     pub fn from_env() -> Result<Self, String> {
-        let mut cfg = if let Ok(path) = std::env::var("JERO_MCP_CONFIG")
-            && !path.trim().is_empty()
-        {
-            let content = std::fs::read_to_string(path.trim())
-                .map_err(|e| format!("failed to read JERO_MCP_CONFIG `{}`: {e}", path.trim()))?;
+        let explicit_cfg = std::env::var("JERO_MCP_CONFIG")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let has_model_override =
+            std::env::var("JERO_MCP_MODEL").is_ok_and(|s| !s.trim().is_empty());
+        let disable_default_cfg = std::env::var_os("JERO_MCP_NO_DEFAULT_CONFIG").is_some();
+
+        let mut cfg = if let Some(path) = explicit_cfg {
+            let content = std::fs::read_to_string(&path)
+                .map_err(|e| format!("failed to read JERO_MCP_CONFIG `{path}`: {e}"))?;
             serde_json::from_str::<Self>(&content)
-                .map_err(|e| format!("failed to parse JERO_MCP_CONFIG `{}`: {e}", path.trim()))?
+                .map_err(|e| format!("failed to parse JERO_MCP_CONFIG `{path}`: {e}"))?
+        } else if !disable_default_cfg
+            && !has_model_override
+            && let Some(default_path) = default_mcp_config_path()
+            && default_path.is_file()
+        {
+            let content = std::fs::read_to_string(&default_path).map_err(|e| {
+                format!(
+                    "failed to read default MCP config `{}`: {e}",
+                    default_path.display()
+                )
+            })?;
+            serde_json::from_str::<Self>(&content).map_err(|e| {
+                format!(
+                    "failed to parse default MCP config `{}`: {e}",
+                    default_path.display()
+                )
+            })?
         } else {
             Self::default()
         };
@@ -510,8 +585,10 @@ pub struct AssistRequest<'a> {
     pub prefer_host: Option<&'a str>,
     /// Optional local model alias or filename stem override.
     pub model: Option<&'a str>,
-    /// Optional thinking-mode override (`None` = `true` for `DeepReasoning`, else profile/false).
+    /// Optional thinking-mode override (`None` = profile preference, else `true` for `DeepReasoning`).
     pub enable_thinking: Option<bool>,
+    /// Optional flag returning extracted reasoning blocks wrapped in `<thinking>...</thinking>`.
+    pub include_thinking: Option<bool>,
     /// Optional deterministic repetition penalty override in milli-units (`1000` = disabled).
     pub repeat_penalty_millis: Option<u32>,
     /// Optional flag skipping family chat-template framing when `true`.
@@ -538,6 +615,7 @@ impl<'a> AssistRequest<'a> {
             prefer_host: None,
             model: None,
             enable_thinking: None,
+            include_thinking: None,
             repeat_penalty_millis: None,
             raw_prompt: None,
             ignore_eos: None,
@@ -830,27 +908,29 @@ impl FleetRouter {
         } else {
             req.input.to_owned()
         };
-        let default_tokens = if effective_kind == TaskKind::DeepReasoning {
-            self.config.default_max_tokens.max(512)
-        } else {
-            self.config.default_max_tokens
+        let default_tokens = match effective_kind {
+            TaskKind::Planning
+            | TaskKind::DeepReasoning
+            | TaskKind::CodeReview
+            | TaskKind::CodeExplain
+            | TaskKind::PrDraft => self.config.default_max_tokens.max(768),
+            TaskKind::Chat | TaskKind::LogTriage => self.config.default_max_tokens.max(512),
+            TaskKind::Auto | TaskKind::FastSummary | TaskKind::DistributedPipeline => {
+                self.config.default_max_tokens
+            }
         };
         let max_tokens = if req.max_tokens == 0 {
             default_tokens
         } else {
             req.max_tokens.min(2048)
         };
-        let effective_thinking = req.enable_thinking.unwrap_or_else(|| {
-            if effective_kind == TaskKind::DeepReasoning {
-                true
-            } else {
-                req.model
-                    .and_then(|m| self.find_local_profile_index(m))
-                    .or_else(|| self.desired_local_profile_index(effective_kind))
-                    .and_then(|i| self.config.local_models[i].enable_thinking)
-                    .unwrap_or(false)
-            }
-        });
+        let profile_thinking = req
+            .model
+            .and_then(|m| self.find_local_profile_index(m))
+            .or_else(|| self.desired_local_profile_index(effective_kind))
+            .and_then(|i| self.config.local_models[i].enable_thinking);
+        let effective_thinking =
+            resolve_effective_thinking(req.enable_thinking, profile_thinking, effective_kind);
         let gen_max_tokens = effective_generation_max_tokens(max_tokens, effective_thinking);
         let prefer = req
             .prefer_host
@@ -873,7 +953,11 @@ impl FleetRouter {
         )?;
 
         let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
-        let cleaned = clean_model_response_for_task(&raw_text, effective_kind);
+        let cleaned = format_model_response_for_task(
+            &raw_text,
+            effective_kind,
+            req.include_thinking.unwrap_or(false),
+        );
         let stats_source = if req.input.is_empty() {
             req.instruction
         } else {
@@ -966,9 +1050,10 @@ impl FleetRouter {
         let total = self.ledger.total();
         json!({
             "residency_policy": self.config.residency.policy.as_str(),
-            "factory_tools_count": 12,
+            "factory_tools_count": crate::mcp::server::TOOL_COUNT,
             "engine_bin_exists": self.config.engine_bin.exists(),
             "diag_bin_exists": self.resolve_diag_bin().exists(),
+            "openscad_available": find_openscad_binary_exists(),
             "max_local_resident_models": self.config.residency.max_local_resident_models,
             "min_swap_interval_secs": self.config.residency.min_swap_interval_secs,
             "min_free_ram_mib": self.config.residency.min_free_ram_mib,
@@ -1668,22 +1753,46 @@ pub fn clean_model_response(raw: &str) -> String {
     clean_model_response_for_task(raw, TaskKind::Auto)
 }
 
-/// Task-aware variant of [`clean_model_response`] that preserves `\nUser:` and `\nTask:` inside
-/// coding, review, log-triage, PR-draft, and reasoning outputs.
+const fn resolve_effective_thinking(
+    req_override: Option<bool>,
+    profile_override: Option<bool>,
+    effective_kind: TaskKind,
+) -> bool {
+    if let Some(v) = req_override {
+        return v;
+    }
+    if let Some(v) = profile_override {
+        return v;
+    }
+    matches!(effective_kind, TaskKind::DeepReasoning)
+}
+
+/// Extracts optional chain-of-thought reasoning blocks and the cleaned visible answer from raw
+/// model output, handling unclosed thought tags safely when generation stops at `max_tokens`.
 #[must_use]
-pub fn clean_model_response_for_task(raw: &str, task_kind: TaskKind) -> String {
+pub fn extract_thinking_and_answer(raw: &str, task_kind: TaskKind) -> (Option<String>, String) {
     let mut text = raw.to_owned();
+    let mut thoughts = Vec::new();
     for (open, close) in [
         ("<think>", "</think>"),
         ("<|think|>", "<|/think|>"),
         ("<|channel>thought", "<channel|>"),
     ] {
         while let Some(start) = text.find(open) {
-            if let Some(end_rel) = text[start + open.len()..].find(close) {
-                let end = start + open.len() + end_rel + close.len();
+            let inner_start = start + open.len();
+            if let Some(end_rel) = text[inner_start..].find(close) {
+                let inner = text[inner_start..inner_start + end_rel].trim();
+                if !inner.is_empty() {
+                    thoughts.push(inner.to_owned());
+                }
+                let end = inner_start + end_rel + close.len();
                 text.replace_range(start..end, "");
             } else {
-                text.replace_range(start..start + open.len(), "");
+                let inner = text[inner_start..].trim();
+                if !inner.is_empty() {
+                    thoughts.push(inner.to_owned());
+                }
+                text.replace_range(start..text.len(), "");
             }
         }
         if let Some(pos) = text.find(close) {
@@ -1720,7 +1829,40 @@ pub fn clean_model_response_for_task(raw: &str, task_kind: TaskKind) -> String {
             text.truncate(pos);
         }
     }
-    text.trim().to_owned()
+    let thought = if thoughts.is_empty() {
+        None
+    } else {
+        Some(thoughts.join("\n\n"))
+    };
+    let mut answer = text.trim().to_owned();
+    if answer.is_empty()
+        && let Some(t) = thought.as_deref()
+    {
+        t.clone_into(&mut answer);
+    }
+    (thought, answer)
+}
+
+fn format_model_response_for_task(
+    raw: &str,
+    task_kind: TaskKind,
+    include_thinking: bool,
+) -> String {
+    let (thought, answer) = extract_thinking_and_answer(raw, task_kind);
+    if include_thinking
+        && let Some(t) = thought.as_deref().filter(|s| !s.is_empty())
+        && answer != t
+    {
+        return format!("<thinking>\n{t}\n</thinking>\n\n{answer}");
+    }
+    answer
+}
+
+/// Task-aware variant of [`clean_model_response`] that preserves `\nUser:` and `\nTask:` inside
+/// coding, review, log-triage, PR-draft, and reasoning outputs.
+#[must_use]
+pub fn clean_model_response_for_task(raw: &str, task_kind: TaskKind) -> String {
+    extract_thinking_and_answer(raw, task_kind).1
 }
 
 struct StderrTail(Arc<std::sync::Mutex<Vec<u8>>>);
@@ -2378,11 +2520,25 @@ fn call_openai_http(
     }
     let val: Value = serde_json::from_slice(&resp_body)
         .map_err(|e| format!("invalid JSON response from `{base_url}`: {e}"))?;
-    val.pointer("/choices/0/message/content")
+    let content = val
+        .pointer("/choices/0/message/content")
         .and_then(Value::as_str)
         .or_else(|| val.pointer("/choices/0/text").and_then(Value::as_str))
-        .map(ToOwned::to_owned)
-        .ok_or_else(|| format!("OpenAI response missing choices[0].message.content: {val}"))
+        .ok_or_else(|| format!("OpenAI response missing choices[0].message.content: {val}"))?;
+    let reasoning = val
+        .pointer("/choices/0/message/reasoning_content")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let has_inline_thought = content.contains("<think>")
+        || content.contains("<|think|>")
+        || content.contains("<|channel>thought");
+    if let Some(r) = reasoning
+        && !has_inline_thought
+    {
+        return Ok(format!("<think>\n{r}\n</think>\n{content}"));
+    }
+    Ok(content.to_owned())
 }
 
 fn read_http_response<R: Read>(stream: &mut R) -> Result<(u16, Vec<u8>), String> {
@@ -2718,6 +2874,8 @@ mod tests {
     fn chat_planning_kinds_and_cold_start_explicit_override() {
         assert_eq!(TaskKind::parse(Some("chat")), TaskKind::Chat);
         assert_eq!(TaskKind::parse(Some("planning")), TaskKind::Planning);
+        assert_eq!(TaskKind::parse(Some("thinking")), TaskKind::DeepReasoning);
+        assert_eq!(TaskKind::parse(Some("think")), TaskKind::DeepReasoning);
         assert!(TaskKind::Planning.preserves_code_markers());
         assert_eq!(
             select_cold_start_spawn_idx(ResidencyPolicy::DualHostSplit, 0, 1, true),
@@ -2731,5 +2889,41 @@ mod tests {
             select_cold_start_spawn_idx(ResidencyPolicy::BoundedLru, 0, 1, false),
             1
         );
+    }
+
+    #[test]
+    fn thinking_precedence_and_trace_extraction() {
+        assert!(!resolve_effective_thinking(
+            None,
+            Some(false),
+            TaskKind::DeepReasoning
+        ));
+        assert!(resolve_effective_thinking(
+            Some(true),
+            Some(false),
+            TaskKind::DeepReasoning
+        ));
+        assert!(resolve_effective_thinking(
+            None,
+            None,
+            TaskKind::DeepReasoning
+        ));
+        assert!(!resolve_effective_thinking(None, None, TaskKind::Chat));
+
+        let raw = "<think>Check modulo arithmetic: (6-3) mod 8 = 3.</think>\nOccupancy is 3.";
+        assert_eq!(
+            format_model_response_for_task(raw, TaskKind::DeepReasoning, false),
+            "Occupancy is 3."
+        );
+        assert_eq!(
+            format_model_response_for_task(raw, TaskKind::DeepReasoning, true),
+            "<thinking>\nCheck modulo arithmetic: (6-3) mod 8 = 3.\n</thinking>\n\nOccupancy is 3."
+        );
+
+        let truncated = "<think>Step 1: verify bounds.";
+        let (thought, answer) = extract_thinking_and_answer(truncated, TaskKind::DeepReasoning);
+        assert_eq!(thought.as_deref(), Some("Step 1: verify bounds."));
+        assert_eq!(answer, "Step 1: verify bounds.");
+        assert!(!answer.contains("<think>"));
     }
 }

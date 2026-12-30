@@ -10,7 +10,6 @@ use jero_manager::mcp::{FleetRouter, McpRouterConfig, handle_jsonrpc};
 use serde_json::{Value, json};
 
 const ALLOWED_PLUGIN_KEYS: &[&str] = &[
-    "$schema",
     "name",
     "displayName",
     "description",
@@ -18,13 +17,9 @@ const ALLOWED_PLUGIN_KEYS: &[&str] = &[
     "disabled",
     "logo",
     "suggestedPrompts",
-    "skills",
     "author",
     "homepage",
     "repository",
-    "license",
-    "keywords",
-    "extensions",
 ];
 
 // Generic private-network / internal-DNS indicators only (no lab hostnames in public repo).
@@ -104,16 +99,14 @@ fn jero_factory_plugin_manifest_components_and_privacy_are_valid() {
         );
     }
 
-    // Verify 8 specialist agents.
+    // Verify 6 specialist agents.
     let expected_agents: BTreeSet<&str> = [
         "jero-factory-director",
-        "jero-chat-thinking",
+        "jero-chat",
+        "jero-planner",
+        "jero-thinking",
         "jero-coding-engineer",
-        "jero-deep-researcher",
         "jero-openscad-cad",
-        "jero-media-speech",
-        "jero-decision-planner",
-        "jero-k3-profiler",
     ]
     .into_iter()
     .collect();
@@ -164,7 +157,7 @@ fn scan_dir_for_topology_leaks(dir: &Path) {
 }
 
 #[test]
-fn mcp_server_lists_all_twelve_composite_factory_tools() {
+fn mcp_server_lists_all_eight_verified_factory_tools() {
     let mut router = FleetRouter::new(McpRouterConfig::default());
     let resp = handle_jsonrpc(
         &mut router,
@@ -184,14 +177,10 @@ fn mcp_server_lists_all_twelve_composite_factory_tools() {
         "grep_context",
         "summarize",
         "local_assist",
-        "fleet_status",
-        "engine_run",
-        "engine_bench",
-        "deep_research",
+        "plan_tasks",
         "cad_openscad",
-        "media_studio",
-        "speech_audio",
-        "decision_plan",
+        "engine_run",
+        "fleet_status",
     ]
     .into_iter()
     .collect();

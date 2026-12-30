@@ -1,29 +1,17 @@
 {
-  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "jero-factory",
   "displayName": "Jero Composite Factory",
-  "version": "0.1.0",
-  "description": "Composite local and distributed RISC-V/Apple Silicon AI factory for coding, deep research, OpenSCAD CAD, media, speech/TTS, decision planning, and hardware profiling.",
+  "version": "0.2.0",
+  "description": "Local Apple Silicon and distributed worker-riscv64 AI factory for chat, planning, thinking, coding, and parametric OpenSCAD CAD.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "Check jero-factory fleet status and summarize this repo's failing checks via compress_log",
-    "Synthesize a parametric OpenSCAD rack bracket v01 and run Manifold DFM verification",
-    "Build a DAG schedule for these CI stages and synthesize a spoken WAV status briefing"
+    "Check jero-factory fleet status and triage failing checks via compress_log",
+    "Create an execution plan with plan_tasks and analyze key invariants with thinking",
+    "Synthesize a parametric OpenSCAD rack bracket v01 and run Manifold verify_dfm"
   ],
   "author": {
     "name": "LMA1980",
     "url": "https://github.com/LMA1980"
   },
-  "repository": "https://github.com/LMA1980/jero-manager",
-  "license": "AGPL-3.0-only",
-  "keywords": [
-    "jero",
-    "mcp",
-    "riscv64",
-    "openscad",
-    "tts",
-    "multimodal",
-    "planning",
-    "local-llm"
-  ]
+  "repository": "https://github.com/LMA1980/jero-manager"
 }

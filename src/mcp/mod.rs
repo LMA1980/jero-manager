@@ -21,7 +21,7 @@ pub use compress::{CompressOptions, CompressedLog, LogHint, compress_log, looks_
 pub use engine_tools::{run_engine_bench, run_engine_cli};
 pub use factory::{
     FactoryDispatcher, call_cad_openscad, call_decision_plan, call_deep_research,
-    call_media_studio, call_speech_audio,
+    call_media_studio, call_plan_tasks, call_speech_audio, sanitize_llm_scad_source,
 };
 pub use grep::{GrepOptions, GrepResult, grep_context, grep_directory};
 pub use hooks::{evaluate_hook_event, normalize_event_name, run_hook_cli};

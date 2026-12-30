@@ -471,27 +471,63 @@ pub fn call_cad_openscad(router: &mut FleetRouter, args: &Value) -> Result<Strin
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or("v01");
-            let scad_source = resolve_scad_source(router, args)?;
-            let mut payload = json!({
-                "revision_id": revision,
-                "scad_source": scad_source,
-            });
-            if let Some(obj) = payload.as_object_mut() {
-                if let Some(parent) = args.get("parent_revision_id").and_then(Value::as_str) {
-                    obj.insert("parent_revision_id".to_owned(), json!(parent));
+            let (mut scad_source, is_prompt_generated) = resolve_scad_source(router, args)?;
+            let mut repair_attempts = 0_u32;
+            let resp = loop {
+                let mut payload = json!({
+                    "revision_id": revision,
+                    "scad_source": scad_source,
+                });
+                if let Some(obj) = payload.as_object_mut() {
+                    if let Some(parent) = args.get("parent_revision_id").and_then(Value::as_str) {
+                        obj.insert("parent_revision_id".to_owned(), json!(parent));
+                    }
+                    if let Some(sha) = args.get("parent_source_sha256").and_then(Value::as_str) {
+                        obj.insert("parent_source_sha256".to_owned(), json!(sha));
+                    }
+                    if let Some(mat) = args.get("material").and_then(Value::as_str) {
+                        obj.insert("material".to_owned(), json!(mat));
+                    }
                 }
-                if let Some(sha) = args.get("parent_source_sha256").and_then(Value::as_str) {
-                    obj.insert("parent_source_sha256".to_owned(), json!(sha));
+                match router.factory_mut()?.dispatch_expect_json(
+                    "POST",
+                    "/v1/cad/synthesize",
+                    Some(&payload),
+                ) {
+                    Ok((ok_resp, _)) => break ok_resp,
+                    Err(err_msg) if is_prompt_generated && repair_attempts == 0 => {
+                        let repair_input = format!(
+                            "Original failing OpenSCAD source:\n{scad_source}\n\nCompiler diagnostic:\n{err_msg}"
+                        );
+                        let req = AssistRequest {
+                            task_kind: TaskKind::CodeExplain,
+                            instruction: "Repair the OpenSCAD source so it compiles cleanly under OpenSCAD 2026.x with zero errors and zero warnings. Emit valid OpenSCAD code only (no markdown fences, no prose, no include/use/import/surface). Keep top-level parameters and ensure every module is invoked.",
+                            input: &repair_input,
+                            prefer_host: None,
+                            model: None,
+                            enable_thinking: Some(false),
+                            include_thinking: None,
+                            repeat_penalty_millis: None,
+                            raw_prompt: None,
+                            ignore_eos: None,
+                            max_tokens: 1024,
+                        };
+                        match router.assist("cad_openscad", &req) {
+                            Ok(repaired) => {
+                                let candidate = sanitize_llm_scad_source(&repaired.text);
+                                if candidate.contains('(') && candidate.contains(';') {
+                                    scad_source = candidate;
+                                    repair_attempts = 1;
+                                    continue;
+                                }
+                                return Err(err_msg);
+                            }
+                            Err(_) => return Err(err_msg),
+                        }
+                    }
+                    Err(err_msg) => return Err(err_msg),
                 }
-                if let Some(mat) = args.get("material").and_then(Value::as_str) {
-                    obj.insert("material".to_owned(), json!(mat));
-                }
-            }
-            let (resp, _) = router.factory_mut()?.dispatch_expect_json(
-                "POST",
-                "/v1/cad/synthesize",
-                Some(&payload),
-            )?;
+            };
             let mut saved_files = Vec::new();
             for key in ["artifacts", "ortho_previews"] {
                 if let Some(items) = resp.get(key).and_then(Value::as_array) {
@@ -517,6 +553,8 @@ pub fn call_cad_openscad(router: &mut FleetRouter, args: &Value) -> Result<Strin
                 "openscad_version": resp.get("openscad_version"),
                 "sandbox_verified": resp.get("sandbox_verified"),
                 "step_topology": resp.get("step_topology"),
+                "repair_attempts": repair_attempts,
+                "scad_source": scad_source,
                 "saved_files": saved_files,
             });
             serde_json::to_string_pretty(&result).unwrap_or_else(|_| result.to_string())
@@ -1002,6 +1040,161 @@ pub fn call_speech_audio(router: &mut FleetRouter, args: &Value) -> Result<Strin
     Ok(format!("{summary}\n\n{stats}"))
 }
 
+/// Runs `plan_tasks`: deterministic critical-path DAG scheduling (`/v1/optimize/solve`) and/or
+/// structured LLM execution-plan synthesis via `TaskKind::Planning`.
+///
+/// # Errors
+/// Returns a descriptive error string when neither `tasks` nor `goal`/`instruction` is provided or
+/// when scheduling fails.
+#[allow(clippy::too_many_lines)]
+pub fn call_plan_tasks(router: &mut FleetRouter, args: &Value) -> Result<String, String> {
+    let goal = args
+        .get("goal")
+        .or_else(|| args.get("instruction"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let tasks_arr = args
+        .get("tasks")
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty());
+
+    if goal.is_none() && tasks_arr.is_none() {
+        return Err("provide at least one of `tasks` (non-empty array) or `goal`".to_owned());
+    }
+
+    let num_workers = args
+        .get("num_workers")
+        .and_then(Value::as_u64)
+        .unwrap_or(2)
+        .max(1);
+    let mut result = json!({});
+
+    if let Some(tasks) = tasks_arr {
+        let mut dag_tasks = Vec::with_capacity(tasks.len());
+        let mut edge_count = 0_usize;
+        let mut labels = Vec::with_capacity(tasks.len());
+        for (idx, t) in tasks.iter().enumerate() {
+            if let Some(name) = t.as_str() {
+                let preds = if idx > 0 {
+                    vec![(idx - 1) as u64]
+                } else {
+                    Vec::new()
+                };
+                edge_count = edge_count.saturating_add(preds.len());
+                labels.push(json!({ "task_id": idx as u64, "name": name }));
+                dag_tasks.push(json!({
+                    "task_id": idx as u64,
+                    "duration_by_worker": vec![1.0_f64; usize::try_from(num_workers).unwrap_or(2)],
+                    "predecessors": preds,
+                    "priority_weight": 1.0,
+                }));
+            } else {
+                let id = t
+                    .get("task_id")
+                    .or_else(|| t.get("id"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(idx as u64);
+                let preds: Vec<u64> = t
+                    .get("predecessors")
+                    .or_else(|| t.get("dependencies"))
+                    .and_then(Value::as_array)
+                    .map(|arr| arr.iter().filter_map(Value::as_u64).collect())
+                    .unwrap_or_default();
+                edge_count = edge_count.saturating_add(preds.len());
+                let durations =
+                    if let Some(durs) = t.get("duration_by_worker").and_then(Value::as_array) {
+                        Value::Array(durs.clone())
+                    } else {
+                        let dur = t.get("duration").and_then(Value::as_f64).unwrap_or(1.0);
+                        Value::Array(vec![json!(dur); usize::try_from(num_workers).unwrap_or(2)])
+                    };
+                if let Some(name) = t.get("name").and_then(Value::as_str) {
+                    labels.push(json!({ "task_id": id, "name": name }));
+                }
+                dag_tasks.push(json!({
+                    "task_id": id,
+                    "duration_by_worker": durations,
+                    "predecessors": preds,
+                    "priority_weight": t.get("priority_weight").and_then(Value::as_f64).unwrap_or(1.0),
+                }));
+            }
+        }
+        let payload = json!({
+            "spec": {
+                "kind": "dag_scheduling",
+                "node_count": dag_tasks.len(),
+                "edge_count": edge_count,
+                "objective_weights": [1.0],
+                "time_budget_ms": args.get("time_budget_ms").and_then(Value::as_u64).unwrap_or(500),
+            },
+            "dag_tasks": dag_tasks,
+            "num_workers": num_workers,
+        });
+        let (resp, _) = router.factory_mut()?.dispatch_expect_json(
+            "POST",
+            "/v1/optimize/solve",
+            Some(&payload),
+        )?;
+        if let Some(obj) = result.as_object_mut() {
+            obj.insert("schedule".to_owned(), resp);
+            if !labels.is_empty() {
+                obj.insert("task_labels".to_owned(), Value::Array(labels));
+            }
+        }
+    }
+
+    if let Some(goal_text) = goal {
+        let context = if let Some(sched) = result.get("schedule") {
+            format!(
+                "Deterministic DAG schedule:\n{}",
+                serde_json::to_string_pretty(sched).unwrap_or_default()
+            )
+        } else {
+            String::new()
+        };
+        let req = AssistRequest {
+            task_kind: TaskKind::Planning,
+            instruction: goal_text,
+            input: &context,
+            prefer_host: args.get("prefer_host").and_then(Value::as_str),
+            model: args.get("model").and_then(Value::as_str),
+            enable_thinking: Some(false),
+            include_thinking: None,
+            repeat_penalty_millis: None,
+            raw_prompt: None,
+            ignore_eos: None,
+            max_tokens: args
+                .get("max_tokens")
+                .and_then(Value::as_u64)
+                .and_then(|v| usize::try_from(v).ok())
+                .unwrap_or(768),
+        };
+        match router.assist("plan_tasks", &req) {
+            Ok(out) => {
+                if let Some(obj) = result.as_object_mut() {
+                    obj.insert("plan".to_owned(), json!(out.text.trim()));
+                    obj.insert("plan_backend".to_owned(), json!(out.backend));
+                    obj.insert("plan_latency_ms".to_owned(), json!(out.latency_ms));
+                }
+            }
+            Err(e) => {
+                if tasks_arr.is_none() {
+                    return Err(e);
+                }
+                if let Some(obj) = result.as_object_mut() {
+                    obj.insert("plan_error".to_owned(), json!(e));
+                }
+            }
+        }
+    }
+
+    let summary = serde_json::to_string_pretty(&result).unwrap_or_else(|_| result.to_string());
+    let stats = TokenStats::from_texts(&args.to_string(), &summary);
+    router.record_tool_stats("plan_tasks", stats);
+    Ok(format!("{summary}\n\n{stats}"))
+}
+
 /// Runs `decision_plan` (`dag_schedule`, `route_cvrp`, `machine_infer`, `guardrail_audit`,
 /// `robotics_act`).
 ///
@@ -1256,26 +1449,69 @@ fn resolve_optional_scad_source(args: &Value) -> Result<Option<String>, String> 
     Ok(None)
 }
 
-fn resolve_scad_source(router: &mut FleetRouter, args: &Value) -> Result<String, String> {
+/// Extracts fenced OpenSCAD/code blocks when present, strips stray markdown fences, and drops
+/// unsafe host-path `include`/`use`/`import`/`surface` directive lines.
+#[must_use]
+pub fn sanitize_llm_scad_source(raw: &str) -> String {
+    let extracted = if let Some(fence_start) = raw.find("```") {
+        let after_open = &raw[fence_start + 3..];
+        let body_start = after_open.find('\n').map_or(0, |idx| idx + 1);
+        let body = &after_open[body_start..];
+        body.find("```").map_or(body, |end| &body[..end])
+    } else {
+        raw
+    };
+    let mut cleaned_lines = Vec::new();
+    for line in extracted.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("include <")
+            || lower.starts_with("include<")
+            || lower.starts_with("use <")
+            || lower.starts_with("use<")
+            || lower.starts_with("import(")
+            || lower.starts_with("surface(")
+        {
+            continue;
+        }
+        cleaned_lines.push(line);
+    }
+    cleaned_lines.join("\n").trim().to_owned()
+}
+
+fn resolve_scad_source(router: &mut FleetRouter, args: &Value) -> Result<(String, bool), String> {
     if let Some(src) = resolve_optional_scad_source(args)? {
-        return Ok(src);
+        return Ok((src, false));
     }
     let prompt = req_str(args, "prompt")?;
-    let req = AssistRequest::simple(
-        TaskKind::CodeExplain,
-        "Emit clean parametric OpenSCAD code only (no markdown fences, no include/use/import/surface).",
-        prompt,
-        512,
-    );
-    if let Ok(out) = router.assist("cad_openscad", &req)
-        && out.text.contains('(')
-        && out.text.contains(';')
-    {
-        return Ok(out.text);
+    let req = AssistRequest {
+        task_kind: TaskKind::CodeExplain,
+        instruction: "Emit valid parametric OpenSCAD 2026.x code only (no markdown fences, no prose, no include/use/import/surface). Define top-level Customizer variables, balance all braces/parentheses/semicolons, and invoke the top-level module at the end.",
+        input: prompt,
+        prefer_host: None,
+        model: None,
+        enable_thinking: Some(false),
+        include_thinking: None,
+        repeat_penalty_millis: None,
+        raw_prompt: None,
+        ignore_eos: None,
+        max_tokens: 1024,
+    };
+    if let Ok(out) = router.assist("cad_openscad", &req) {
+        let sanitized = sanitize_llm_scad_source(&out.text);
+        if sanitized.contains('(') && sanitized.contains(';') {
+            return Ok((sanitized, true));
+        }
     }
-    Ok(format!(
-        "// Parametric fallback generated for: {}\nwidth = 40; // [10:200]\ndepth = 30; // [10:200]\nheight = 12; // [4:100]\nwall = 2.4; // [1.2:6.0]\ndifference() {{\n  cube([width, depth, height]);\n  translate([wall, wall, wall]) cube([width - 2*wall, depth - 2*wall, height]);\n}}\n",
-        prompt.replace('\n', " ")
+    Ok((
+        format!(
+            "// Parametric fallback generated for: {}\nwidth = 40; // [10:200]\ndepth = 30; // [10:200]\nheight = 12; // [4:100]\nwall = 2.4; // [1.2:6.0]\ndifference() {{\n  cube([width, depth, height]);\n  translate([wall, wall, wall]) cube([width - 2*wall, depth - 2*wall, height]);\n}}\n",
+            prompt.replace('\n', " ")
+        ),
+        false,
     ))
 }
 
@@ -1493,5 +1729,43 @@ mod tests {
         assert!(plan.contains("makespan"));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn sanitize_llm_scad_strips_fences_prose_and_unsafe_directives() {
+        let raw = "Here is your part:\n```openscad\ninclude <evil.scad>\nuse <lib.scad>\nimport(\"a.stl\");\nsurface(\"b.png\");\nwidth = 40;\ncube([width, 20, 10]);\n```\nHope this helps.";
+        let cleaned = sanitize_llm_scad_source(raw);
+        assert_eq!(cleaned, "width = 40;\ncube([width, 20, 10]);");
+    }
+
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn plan_tasks_schedules_string_and_object_dags_without_llm() {
+        let mut router = FleetRouter::new(McpRouterConfig::default());
+        let str_plan = call_plan_tasks(
+            &mut router,
+            &json!({
+                "tasks": ["fmt", "clippy", "test"],
+                "num_workers": 2
+            }),
+        )
+        .expect("string dag ok");
+        assert!(str_plan.contains("makespan"));
+        assert!(str_plan.contains("task_labels"));
+
+        let obj_plan = call_plan_tasks(
+            &mut router,
+            &json!({
+                "goal": "Run CI checks",
+                "tasks": [
+                    {"task_id": 0, "name": "fmt", "duration": 1.0, "predecessors": []},
+                    {"task_id": 1, "name": "test", "duration": 2.0, "predecessors": [0]}
+                ],
+                "num_workers": 2
+            }),
+        )
+        .expect("object dag graceful fallback ok");
+        assert!(obj_plan.contains("makespan"));
+        assert!(obj_plan.contains("plan_error"));
     }
 }

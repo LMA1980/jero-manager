@@ -346,7 +346,7 @@ fn test_jero_mcp_protocol_compression_dual_host_mtls_and_fallback() {
         &json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}),
     );
     let tool_list = tools["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tool_list.len(), 12);
+    assert_eq!(tool_list.len(), 8);
 
     // 2. compress_log >= 75% reduction preserving errors & failing test
     let mut log = String::new();
