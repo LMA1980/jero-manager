@@ -205,8 +205,31 @@ fn place_control_plane_domain(
     }
 }
 
+fn print_usage() {
+    println!(
+        "Usage: jero-manager [OPTIONS]\n\n\
+         Control plane and IPC daemon for the SpacemiT K3 AI platform.\n\n\
+         Options:\n  \
+           -h, --help      Display this help message\n  \
+           -V, --version   Display version information"
+    );
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    for arg in std::env::args().skip(1) {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                print_usage();
+                return Ok(());
+            }
+            "-V" | "--version" => {
+                println!("jero-manager {}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
     let bind_addr = resolve_bind_addr();
 
     // Initialize control plane capacity and runtime

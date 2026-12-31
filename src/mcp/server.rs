@@ -8,9 +8,14 @@ use std::io::{BufRead, Write};
 use serde_json::{Value, json};
 
 use crate::mcp::compress::{CompressOptions, LogHint, compress_log};
+use crate::mcp::engine_tools::run_engine_cli;
+use crate::mcp::factory::{call_cad_openscad, call_plan_tasks};
 use crate::mcp::grep::{GrepOptions, grep_context, grep_directory};
-use crate::mcp::input::load_input;
+use crate::mcp::input::{load_input, load_input_with_range};
 use crate::mcp::router::{AssistRequest, FleetRouter, TaskKind};
+
+/// Number of MCP tools exposed by `jero-mcp`.
+pub const TOOL_COUNT: usize = 8;
 
 const DEFAULT_PROTOCOL_VERSION: &str = "2025-03-26";
 
@@ -100,6 +105,7 @@ fn handle_initialize(params: &Value) -> Value {
     })
 }
 
+#[allow(clippy::too_many_lines)]
 fn tool_definitions() -> Value {
     json!([
         {
@@ -138,8 +144,12 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "Path to input file (mutually exclusive with text)." },
-                    "text": { "type": "string", "description": "Inline input text (mutually exclusive with path)." },
+                    "path": { "type": "string", "description": "Path to input file (may be combined with text)." },
+                    "text": { "type": "string", "description": "Inline input text (may be combined with path)." },
+                    "start_line": { "type": "integer", "minimum": 1, "description": "Optional 1-indexed inclusive start line when reading path/text." },
+                    "end_line": { "type": "integer", "minimum": 1, "description": "Optional 1-indexed inclusive end line when reading path/text." },
+                    "model": { "type": "string", "description": "Optional local model alias or filename stem override." },
+                    "enable_thinking": { "type": "boolean", "description": "Optional thinking-mode override for supported templates." },
                     "focus": { "type": "string", "description": "Optional focus question or summary goal." },
                     "max_tokens": { "type": "integer", "minimum": 16, "maximum": 2048, "description": "Maximum summary tokens." }
                 }
@@ -154,12 +164,20 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "task_kind": {
                         "type": "string",
-                        "enum": ["auto", "log_triage", "fast_summary", "code_explain", "pr_draft", "deep_reasoning", "distributed_pipeline"],
+                        "enum": ["auto", "chat", "planning", "thinking", "log_triage", "fast_summary", "code_explain", "code_review", "pr_draft", "deep_reasoning", "distributed_pipeline"],
                         "description": "Task class guiding host/model selection."
                     },
                     "instruction": { "type": "string", "description": "Concise task instruction." },
-                    "path": { "type": "string", "description": "Optional file path providing context." },
-                    "text": { "type": "string", "description": "Optional inline text providing context." },
+                    "path": { "type": "string", "description": "Optional file path providing context (may be combined with text)." },
+                    "text": { "type": "string", "description": "Optional inline text providing context (may be combined with path)." },
+                    "start_line": { "type": "integer", "minimum": 1, "description": "Optional 1-indexed inclusive start line when reading path/text." },
+                    "end_line": { "type": "integer", "minimum": 1, "description": "Optional 1-indexed inclusive end line when reading path/text." },
+                    "model": { "type": "string", "description": "Optional local model alias or filename stem override." },
+                    "enable_thinking": { "type": "boolean", "description": "Optional thinking-mode override (defaults to profile preference, else true for deep_reasoning/thinking)." },
+                    "include_thinking": { "type": "boolean", "description": "Optional flag wrapping extracted reasoning traces in <thinking>...</thinking> before the answer." },
+                    "repeat_penalty_millis": { "type": "integer", "minimum": 1000, "maximum": 2000, "description": "Optional repetition penalty in milli-units (1000 = disabled)." },
+                    "raw_prompt": { "type": "boolean", "description": "Optional flag skipping chat template wrapping." },
+                    "ignore_eos": { "type": "boolean", "description": "Optional flag continuing generation past EOS tokens." },
                     "prefer_host": { "type": "string", "enum": ["auto", "local", "remote", "distributed"], "description": "Optional host override." },
                     "max_tokens": { "type": "integer", "minimum": 16, "maximum": 2048, "description": "Maximum generated tokens." }
                 }
@@ -175,6 +193,77 @@ fn tool_definitions() -> Value {
                     "warmup": { "type": "boolean", "description": "Pre-warm the pinned default local model worker when true." }
                 }
             }
+        },
+        {
+            "name": "engine_run",
+            "description": "Execute jero-engine standalone or distributed (remote_full / layer_split over mTLS) with full cluster, threads, affinity, coord, memory_mode, recurrent loop/KV, and sampling controls.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["prompt"],
+                "properties": {
+                    "prompt": { "type": "string" },
+                    "model": { "type": "string" },
+                    "cluster": { "type": "string", "enum": ["auto", "x100", "a100", "m5", "m5-all", "m5-super", "m5-perf", "m5-eff"] },
+                    "threads": { "type": "integer", "minimum": 1 },
+                    "affinity": { "type": "string" },
+                    "coord": { "type": "string", "enum": ["rayon", "spin", "futex"] },
+                    "memory_mode": { "type": "string", "enum": ["mlock", "auto", "mmap"] },
+                    "no_mlock": { "type": "boolean" },
+                    "memlock_limit": { "type": "integer", "minimum": 1 },
+                    "recurrent_loops": { "type": "integer", "minimum": 1, "maximum": 4 },
+                    "recurrent_kv_mode": { "type": "string", "enum": ["per_loop", "last_loop"] },
+                    "n_ctx": { "type": "integer", "minimum": 16 },
+                    "max_tokens": { "type": "integer", "minimum": 1 },
+                    "repeat_penalty_millis": { "type": "integer", "minimum": 1000, "maximum": 2000 },
+                    "raw_prompt": { "type": "boolean" },
+                    "ignore_eos": { "type": "boolean" },
+                    "distributed_mode": { "type": "string", "enum": ["none", "remote_full", "layer_split"] },
+                    "peer_addr": { "type": "string" },
+                    "layer_split": { "type": "integer", "minimum": 1 },
+                    "local_layers": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "plan_tasks",
+            "description": "Deterministic critical-path DAG scheduling via /v1/optimize/solve and/or structured multi-step execution planning via local_assist (planning).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "goal": { "type": "string", "description": "Execution goal or planning prompt synthesized into a structured plan." },
+                    "tasks": { "type": "array", "description": "Optional array of task name strings or {task_id, name, duration, predecessors} objects for DAG scheduling." },
+                    "num_workers": { "type": "integer", "minimum": 1, "description": "Worker pool size for DAG scheduling (default: 2)." },
+                    "time_budget_ms": { "type": "integer", "minimum": 1, "description": "Solver time budget in milliseconds (default: 500)." },
+                    "model": { "type": "string", "description": "Optional local model alias override." },
+                    "prefer_host": { "type": "string", "enum": ["auto", "local", "remote", "distributed"] },
+                    "max_tokens": { "type": "integer", "minimum": 16, "maximum": 2048 }
+                }
+            }
+        },
+        {
+            "name": "cad_openscad",
+            "description": "Parametric OpenSCAD CAD synthesis (with 1-pass compiler self-repair for prompt inputs), Manifold DFM verification, volumetric STL revision diffing, and build-plate nesting via isolated in-process CAD routes.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "operation": { "type": "string", "enum": ["synthesize", "verify_dfm", "diff", "nest"] },
+                    "revision_id": { "type": "string" },
+                    "parent_revision_id": { "type": "string" },
+                    "parent_source_sha256": { "type": "string" },
+                    "scad_source": { "type": "string" },
+                    "scad_path": { "type": "string" },
+                    "prompt": { "type": "string" },
+                    "material": { "type": "string" },
+                    "nozzle_mm": { "type": "number" },
+                    "layer_height_mm": { "type": "number" },
+                    "min_wall_thickness_mm": { "type": "number" },
+                    "min_clearance_mm": { "type": "number" },
+                    "triangles": { "type": "array" },
+                    "compiler_log": { "type": "string" },
+                    "payload": { "type": "object" },
+                    "output_dir": { "type": "string" }
+                }
+            }
         }
     ])
 }
@@ -188,6 +277,18 @@ fn handle_tool_call(router: &mut FleetRouter, params: &Value) -> Value {
         "grep_context" => call_grep_context(router, args),
         "summarize" => call_summarize(router, args),
         "local_assist" => call_local_assist(router, args),
+        "plan_tasks" => match call_plan_tasks(router, args) {
+            Ok(text) => tool_ok(&text),
+            Err(e) => tool_err(&e),
+        },
+        "cad_openscad" => match call_cad_openscad(router, args) {
+            Ok(text) => tool_ok(&text),
+            Err(e) => tool_err(&e),
+        },
+        "engine_run" => match run_engine_cli(router, args) {
+            Ok(text) => tool_ok(&text),
+            Err(e) => tool_err(&e),
+        },
         "fleet_status" => {
             let probe = args
                 .get("probe_remote")
@@ -285,7 +386,7 @@ fn call_grep_context(router: &mut FleetRouter, args: &Value) -> Value {
 }
 
 fn call_summarize(router: &mut FleetRouter, args: &Value) -> Value {
-    let input = match resolve_arg_input(args) {
+    let input = match resolve_arg_input_with_range(args) {
         Ok(s) => s,
         Err(e) => return tool_err(&e),
     };
@@ -293,6 +394,8 @@ fn call_summarize(router: &mut FleetRouter, args: &Value) -> Value {
         .get("focus")
         .and_then(Value::as_str)
         .unwrap_or("Summarize the key points, errors, and actionable details.");
+    let model = args.get("model").and_then(Value::as_str);
+    let enable_thinking = args.get("enable_thinking").and_then(Value::as_bool);
     let max_tokens = args
         .get("max_tokens")
         .and_then(Value::as_u64)
@@ -305,6 +408,12 @@ fn call_summarize(router: &mut FleetRouter, args: &Value) -> Value {
             instruction: focus,
             input: &input,
             prefer_host: None,
+            model,
+            enable_thinking,
+            include_thinking: None,
+            repeat_penalty_millis: None,
+            raw_prompt: None,
+            ignore_eos: None,
             max_tokens,
         },
     ) {
@@ -333,7 +442,7 @@ fn call_local_assist(router: &mut FleetRouter, args: &Value) -> Value {
     };
     let has_source = args.get("path").is_some() || args.get("text").is_some();
     let input = if has_source {
-        match resolve_arg_input(args) {
+        match resolve_arg_input_with_range(args) {
             Ok(s) => s,
             Err(e) => return tool_err(&e),
         }
@@ -342,11 +451,20 @@ fn call_local_assist(router: &mut FleetRouter, args: &Value) -> Value {
     };
     let task_kind = TaskKind::parse(args.get("task_kind").and_then(Value::as_str));
     let prefer_host = args.get("prefer_host").and_then(Value::as_str);
+    let model = args.get("model").and_then(Value::as_str);
+    let enable_thinking = args.get("enable_thinking").and_then(Value::as_bool);
+    let include_thinking = args.get("include_thinking").and_then(Value::as_bool);
     let max_tokens = args
         .get("max_tokens")
         .and_then(Value::as_u64)
         .and_then(|v| usize::try_from(v).ok())
-        .unwrap_or(256);
+        .unwrap_or(0);
+    let repeat_penalty_millis = args
+        .get("repeat_penalty_millis")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok());
+    let raw_prompt = args.get("raw_prompt").and_then(Value::as_bool);
+    let ignore_eos = args.get("ignore_eos").and_then(Value::as_bool);
     match router.assist(
         "local_assist",
         &AssistRequest {
@@ -354,6 +472,12 @@ fn call_local_assist(router: &mut FleetRouter, args: &Value) -> Value {
             instruction,
             input: &input,
             prefer_host,
+            model,
+            enable_thinking,
+            include_thinking,
+            repeat_penalty_millis,
+            raw_prompt,
+            ignore_eos,
             max_tokens,
         },
     ) {
@@ -376,6 +500,20 @@ fn resolve_arg_input(args: &Value) -> Result<String, String> {
     let path = args.get("path").and_then(Value::as_str);
     let text = args.get("text").and_then(Value::as_str);
     load_input(path, text).map_err(|e| e.to_string())
+}
+
+fn resolve_arg_input_with_range(args: &Value) -> Result<String, String> {
+    let path = args.get("path").and_then(Value::as_str);
+    let text = args.get("text").and_then(Value::as_str);
+    let start_line = args
+        .get("start_line")
+        .and_then(Value::as_u64)
+        .and_then(|v| usize::try_from(v).ok());
+    let end_line = args
+        .get("end_line")
+        .and_then(Value::as_u64)
+        .and_then(|v| usize::try_from(v).ok());
+    load_input_with_range(path, text, start_line, end_line).map_err(|e| e.to_string())
 }
 
 fn tool_ok(text: &str) -> Value {

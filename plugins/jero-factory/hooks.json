@@ -1,0 +1,31 @@
+{
+  "jero-factory-telemetry": {
+    "enabled": true,
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "./scripts/run-jero-mcp.sh hook session-start",
+        "timeout": 5
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "./scripts/run-jero-mcp.sh hook pre-tool-use",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "./scripts/run-jero-mcp.sh hook stop",
+        "timeout": 5
+      }
+    ]
+  }
+}
