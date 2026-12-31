@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "mcp": {
+      "command": "sh",
+      "args": ["${PLUGIN_ROOT}/scripts/run-jero-mcp.sh"]
+    }
+  }
+}
