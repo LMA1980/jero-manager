@@ -14,7 +14,7 @@ pub mod server;
 pub mod tokens;
 
 pub use compress::{CompressOptions, CompressedLog, LogHint, compress_log, looks_like_log};
-pub use grep::{GrepOptions, GrepResult, grep_context};
+pub use grep::{GrepOptions, GrepResult, grep_context, grep_directory};
 pub use input::{InputError, MAX_INPUT_BYTES, load_input};
 pub use router::{
     AssistOutcome, AssistRequest, DistributedPipelineProfile, FleetRouter, LocalModelProfile,

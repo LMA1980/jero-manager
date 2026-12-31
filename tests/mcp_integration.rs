@@ -504,6 +504,68 @@ fn test_jero_mcp_protocol_compression_dual_host_mtls_and_fallback() {
             .unwrap_or(0)
             > 0
     );
+    assert!(snap.get("active_locals").is_some());
+    assert!(snap.get("local_avg_latency_ms").is_some());
+    assert!(snap.get("remote_avg_latency_ms").is_some());
+
+    // 7. Instruction-only local_assist records non-zero input_bytes
+    let inst_only = send_rpc(
+        &mut stdin,
+        &mut stdout,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": { "name": "local_assist", "arguments": { "task_kind": "fast_summary", "instruction": "Summarize platform invariants concisely." } }
+        }),
+    );
+    let inst_txt = inst_only["result"]["content"][0]["text"]
+        .as_str()
+        .expect("inst txt");
+    assert!(
+        !inst_txt.contains("input_bytes=0"),
+        "expected non-zero input_bytes for instruction-only call: {inst_txt}"
+    );
+
+    // 8. Directory grep_context with file_ext filter
+    let grep_dir = tmp.0.join("src_tree");
+    std::fs::create_dir_all(&grep_dir).expect("mkdir src_tree");
+    std::fs::write(grep_dir.join("keep.rs"), "pub fn unique_mcp_marker() {}\n").expect("write rs");
+    std::fs::write(grep_dir.join("skip.md"), "unique_mcp_marker in md\n").expect("write md");
+    let gd = send_rpc(
+        &mut stdin,
+        &mut stdout,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": {
+                "name": "grep_context",
+                "arguments": { "path": grep_dir, "pattern": "unique_mcp_marker", "file_ext": "rs", "context_lines": 0 }
+            }
+        }),
+    );
+    let gd_txt = gd["result"]["content"][0]["text"].as_str().expect("gd txt");
+    assert!(gd_txt.contains("keep.rs:1: pub fn unique_mcp_marker() {}"));
+    assert!(!gd_txt.contains("skip.md"));
+
+    // 9. nextest + Miri + compiler help hint compression
+    let nx_log = "    PASS [   0.01s] demo::ok_1\n    FAIL [   0.02s] demo::bad_1\nerror[E0308]: mismatched types\n  --> src/lib.rs:9:5\n  = help: convert to `usize`\n  Summary [   0.10s] 2 tests run: 1 passed, 1 failed\n";
+    let nx_res = send_rpc(
+        &mut stdin,
+        &mut stdout,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 13,
+            "method": "tools/call",
+            "params": { "name": "compress_log", "arguments": { "text": nx_log } }
+        }),
+    );
+    let nx_txt = nx_res["result"]["content"][0]["text"]
+        .as_str()
+        .expect("nx txt");
+    assert!(nx_txt.contains("demo::bad_1"));
+    assert!(nx_txt.contains("convert to `usize`"));
 
     drop(stdin);
     let st = child.wait().expect("wait jero-mcp");

@@ -8,7 +8,7 @@ use std::io::{BufRead, Write};
 use serde_json::{Value, json};
 
 use crate::mcp::compress::{CompressOptions, LogHint, compress_log};
-use crate::mcp::grep::{GrepOptions, grep_context};
+use crate::mcp::grep::{GrepOptions, grep_context, grep_directory};
 use crate::mcp::input::load_input;
 use crate::mcp::router::{AssistRequest, FleetRouter, TaskKind};
 
@@ -117,14 +117,15 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "grep_context",
-            "description": "Extract bounded context windows matching a literal or `|`-alternated pattern (supports `^`/`$` anchors) from a large file or text without loading the whole file into cloud context.",
+            "description": "Extract bounded context windows matching a literal or `|`-alternated pattern (supports `^`/`$` anchors) from a large file, directory tree, or inline text without loading the whole file into cloud context.",
             "inputSchema": {
                 "type": "object",
                 "required": ["pattern"],
                 "properties": {
-                    "path": { "type": "string", "description": "Path to file (mutually exclusive with text)." },
+                    "path": { "type": "string", "description": "Path to file or directory (mutually exclusive with text)." },
                     "text": { "type": "string", "description": "Inline text (mutually exclusive with path)." },
                     "pattern": { "type": "string", "description": "Literal substring or `|`-separated alternatives." },
+                    "file_ext": { "type": "string", "description": "Optional comma-separated file extension filter when path is a directory (e.g. `rs,toml`)." },
                     "context_lines": { "type": "integer", "minimum": 0, "maximum": 10, "description": "Context lines before and after each match." },
                     "max_matches": { "type": "integer", "minimum": 1, "maximum": 200, "description": "Maximum matched lines expanded." },
                     "case_insensitive": { "type": "boolean", "description": "ASCII case-insensitive matching." }
@@ -166,11 +167,12 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "fleet_status",
-            "description": "Inspect active residency policy, resident local model PID/uptime, available RAM, remote peer reachability, swap/anti-thrash counters, and cumulative token savings.",
+            "description": "Inspect active residency policy, resident local model PID/uptime, available RAM, remote peer reachability, warm bridge status, swap/anti-thrash counters, and cumulative token savings.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "probe_remote": { "type": "boolean", "description": "Actively probe remote TCP reachability when true." }
+                    "probe_remote": { "type": "boolean", "description": "Actively probe remote TCP reachability when true." },
+                    "warmup": { "type": "boolean", "description": "Pre-warm the pinned default local model worker when true." }
                 }
             }
         }
@@ -191,7 +193,8 @@ fn handle_tool_call(router: &mut FleetRouter, params: &Value) -> Value {
                 .get("probe_remote")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let snapshot = router.fleet_status(probe);
+            let warmup = args.get("warmup").and_then(Value::as_bool).unwrap_or(false);
+            let snapshot = router.fleet_status_with_warmup(probe, warmup);
             tool_ok(
                 &serde_json::to_string_pretty(&snapshot).unwrap_or_else(|_| snapshot.to_string()),
             )
@@ -224,10 +227,6 @@ fn call_compress_log(router: &mut FleetRouter, args: &Value) -> Value {
 }
 
 fn call_grep_context(router: &mut FleetRouter, args: &Value) -> Value {
-    let input = match resolve_arg_input(args) {
-        Ok(s) => s,
-        Err(e) => return tool_err(&e),
-    };
     let pattern = args
         .get("pattern")
         .and_then(Value::as_str)
@@ -247,15 +246,34 @@ fn call_grep_context(router: &mut FleetRouter, args: &Value) -> Value {
         .get("case_insensitive")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let res = grep_context(
-        &input,
-        &GrepOptions {
-            pattern,
-            context_lines,
-            max_matches,
-            case_insensitive,
-        },
-    );
+    let file_ext = args.get("file_ext").and_then(Value::as_str);
+    let opts = GrepOptions {
+        pattern,
+        context_lines,
+        max_matches,
+        case_insensitive,
+    };
+
+    let path_arg = args
+        .get("path")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty());
+    let has_text = args.get("text").is_some();
+    let res = if let Some(p) = path_arg
+        && !has_text
+        && std::path::Path::new(p).is_dir()
+    {
+        match grep_directory(std::path::Path::new(p), &opts, file_ext) {
+            Ok(r) => r,
+            Err(e) => return tool_err(&e.to_string()),
+        }
+    } else {
+        let input = match resolve_arg_input(args) {
+            Ok(s) => s,
+            Err(e) => return tool_err(&e),
+        };
+        grep_context(&input, &opts)
+    };
     router.record_tool_stats("grep_context", res.stats);
     let text = format!(
         "{}\n\nmatches={}\n{}",
