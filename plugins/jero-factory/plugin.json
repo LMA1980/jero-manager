@@ -1,0 +1,17 @@
+{
+  "name": "jero-factory",
+  "displayName": "Jero Composite Factory",
+  "version": "0.2.0",
+  "description": "Local Apple Silicon and distributed worker-riscv64 AI factory for chat, planning, thinking, coding, and parametric OpenSCAD CAD.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Check jero-factory fleet status and triage failing checks via compress_log",
+    "Create an execution plan with plan_tasks and analyze key invariants with thinking",
+    "Synthesize a parametric OpenSCAD rack bracket v01 and run Manifold verify_dfm"
+  ],
+  "author": {
+    "name": "LMA1980",
+    "url": "https://github.com/LMA1980"
+  },
+  "repository": "https://github.com/LMA1980/jero-manager"
+}
